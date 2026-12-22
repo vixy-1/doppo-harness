@@ -23,9 +23,9 @@ export type Msg =
       content: string | null;
       calls: ToolCall[];
       /**
-       * Accumulated reasoning/thinking text for this assistant turn. Only
-       * retained for tool-call turns (DeepSeek requires it be replayed inside
-       * the active tool loop); omitted otherwise.
+       * Accumulated reasoning/thinking text for this assistant turn. Retained
+       * on every assistant turn so providers that require `reasoning_content`
+       * across the whole history can receive it back on the next request.
        */
       reasoning?: string;
     }

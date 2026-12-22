@@ -237,6 +237,25 @@ describe("run lifecycle", () => {
     );
     expect(logged.some((entry) => entry.type === "auditor_result" && entry.passed === false)).toBe(true);
   });
+
+  it("retains reasoning on assistant turns that make no tool calls", async () => {
+    const { run, session } = setup({
+      llmClient: {
+        async streamTurn(_req, onDelta, onReasoning) {
+          onReasoning?.("I should answer directly.");
+          onDelta?.("Done.");
+          return answer("Done.");
+        },
+      },
+    });
+    expect((await run()).endReason).toBe("completed");
+    const assistant = session.messages.find((m) => m.role === "assistant");
+    expect(assistant).toMatchObject({
+      role: "assistant",
+      content: "Done.",
+      reasoning: "I should answer directly.",
+    });
+  });
 });
 
 describe("apply_patch checkpoint integration", () => {

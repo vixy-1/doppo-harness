@@ -13,7 +13,7 @@ Vercel AI SDK Core + Hono 製で、ブラウザ UI から複数のクラウド�
   - 接続プロバイダーの `/models` を自動取得し、右パネルまたはチャット入力欄下部のクイックセレクタから検索・スクロール選択。
   - プロバイダー／モデルごとの対応 **Reasoning Effort**（例: `medium` の無いプロバイダーなど）に自動適合。
 - **Model-Adaptive Harness（全モデル自動最適化）**
-  - Claude / OpenAI / Gemini / DeepSeek / Local のモデルファミリーを自動判定し、静的プロンプト最適化（Prefix Cache 維持）・推論モデル向け `max_tokens` 自動下限・`edit_file`/`apply_patch` 失敗時の近傍スニペット自動提示・DeepSeek ツール間 `reasoning_content` 保持・Gemini 向け JSON Schema サニタイズ・OpenRouter 経由 Claude 向けの自動プロンプトキャッシュ（`cache_control: ephemeral`、※Anthropic 直接の OpenAI 互換エンドポイントはキャッシュ非対応のため対象外）を自動適用。
+  - Claude / OpenAI / Gemini / DeepSeek / Local のモデルファミリーを自動判定し、静的プロンプト最適化（Prefix Cache 維持）・推論モデル向け `max_tokens` 自動下限・`edit_file`/`apply_patch` 失敗時の近傍スニペット自動提示・履歴全体の thinking 再送（DeepSeek系は `reasoning_content`、OpenRouter は `reasoning`）・Gemini 向け JSON Schema サニタイズ・OpenRouter 経由 Claude 向けの自動プロンプトキャッシュ（`cache_control: ephemeral`、※Anthropic 直接の OpenAI 互換エンドポイントはキャッシュ非対応のため対象外）を自動適用。
 - **常設 TODO バー & 独立 Verification Auditor**
   - エージェントが作成したタスク進捗をチャット入力欄直上の折りたたみ TODO バーにリアルタイム表示。
   - `Verification Contract` が設定されている場合、編集権限を持たない独立 Auditor セッションで完了条件を実測検証（fail-closed）。

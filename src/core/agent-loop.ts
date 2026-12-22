@@ -897,8 +897,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           emit({ type: "delta", text: delta });
         },
         (reasoningDelta) => {
-          // Accumulate this turn's reasoning (capped) for DeepSeek-style
-          // providers that must see it replayed inside the tool loop.
+          // Accumulate this turn's reasoning (capped) for providers that must
+          // see it replayed on later requests.
           if (turnReasoning.length < MAX_STORED_REASONING_CHARS) {
             turnReasoning = (turnReasoning + reasoningDelta).slice(
               0,
@@ -987,7 +987,11 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         content: fullText || null,
         calls: protocol === "text" ? [] : calls,
       };
-      if (calls.length > 0 && turnReasoning.trim().length > 0) {
+      // Keep the turn's thinking for every assistant turn, not only tool-call
+      // turns: providers that require `reasoning_content` check the whole
+      // history on every follow-up, and dropping it mid-task discards the
+      // model's chain of thought. (Previously this was gated on calls.length.)
+      if (turnReasoning.trim().length > 0) {
         assistantMessage.reasoning = turnReasoning;
       }
       session.push(assistantMessage);
