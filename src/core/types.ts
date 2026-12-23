@@ -6,6 +6,12 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: string;
+  /**
+   * Provider-specific metadata that must ride back with this call (e.g.
+   * Gemini's `google.thoughtSignature`). Dropping it makes the next request
+   * fail with a 400 on reasoning models that sign their tool calls.
+   */
+  providerMetadata?: Record<string, unknown>;
 }
 
 /** Base64-encoded image attached to a user or tool message for multimodal models. */
@@ -23,11 +29,17 @@ export type Msg =
       content: string | null;
       calls: ToolCall[];
       /**
-       * Accumulated reasoning/thinking text for this assistant turn. Only
-       * retained for tool-call turns (DeepSeek requires it be replayed inside
-       * the active tool loop); omitted otherwise.
+       * Accumulated reasoning/thinking text for this assistant turn. Retained
+       * on every assistant turn so providers that require `reasoning_content`
+       * across the whole history can receive it back on the next request.
        */
       reasoning?: string;
+      /**
+       * Provider-specific metadata for the reasoning block (Anthropic's
+       * `anthropic.signature` / `anthropic.redactedData`, etc.). Required to
+       * replay a thinking block verbatim; text alone cannot be sent back.
+       */
+      reasoningProviderMetadata?: Record<string, unknown>;
     }
   | {
       role: "tool";

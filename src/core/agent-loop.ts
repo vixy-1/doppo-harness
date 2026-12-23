@@ -225,6 +225,32 @@ const MAX_CIRCUIT_ERRORS = 3;
 const MAX_STORED_REASONING_CHARS = 16_000;
 
 /**
+ * Merges provider metadata emitted alongside reasoning deltas. Anthropic sends
+ * the thinking signature as a separate empty delta, and redacted thinking
+ * arrives on reasoning-start — both must survive to the next request.
+ */
+function mergeProviderMetadata(
+  current: Record<string, unknown> | undefined,
+  incoming: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!incoming) return current;
+  const next: Record<string, unknown> = { ...(current ?? {}) };
+  for (const [provider, value] of Object.entries(incoming)) {
+    const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+      v !== null && typeof v === "object" && !Array.isArray(v);
+    if (isPlainObject(value)) {
+      next[provider] = {
+        ...(isPlainObject(next[provider]) ? (next[provider] as Record<string, unknown>) : {}),
+        ...value,
+      };
+    } else {
+      next[provider] = value;
+    }
+  }
+  return next;
+}
+
+/**
  * Read-only tools whose executions are independent, so a model turn that emits
  * several of them can run them concurrently. Mutating/execution tools stay
  * serial to keep side effects ordered and reversible.
@@ -878,6 +904,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       let streamedText = "";
       let sawOutputStream = false;
       let turnReasoning = "";
+      let turnReasoningMetadata: Record<string, unknown> | undefined;
       const turnResult = await llmClient.streamTurn(
         {
           system: prompt.system,
@@ -896,9 +923,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           streamedText += delta;
           emit({ type: "delta", text: delta });
         },
-        (reasoningDelta) => {
-          // Accumulate this turn's reasoning (capped) for DeepSeek-style
-          // providers that must see it replayed inside the tool loop.
+        (reasoningDelta, providerMetadata) => {
+          turnReasoningMetadata = mergeProviderMetadata(
+            turnReasoningMetadata,
+            providerMetadata,
+          );
+          if (reasoningDelta.length === 0) return;
+          // Accumulate this turn's reasoning (capped) for providers that must
+          // see it replayed on later requests.
           if (turnReasoning.length < MAX_STORED_REASONING_CHARS) {
             turnReasoning = (turnReasoning + reasoningDelta).slice(
               0,
@@ -987,8 +1019,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         content: fullText || null,
         calls: protocol === "text" ? [] : calls,
       };
-      if (calls.length > 0 && turnReasoning.trim().length > 0) {
+      // Keep the turn's thinking for every assistant turn, not only tool-call
+      // turns: providers that require `reasoning_content` check the whole
+      // history on every follow-up, and dropping it mid-task discards the
+      // model's chain of thought. (Previously this was gated on calls.length.)
+      if (turnReasoning.trim().length > 0) {
         assistantMessage.reasoning = turnReasoning;
+      }
+      if (turnReasoningMetadata !== undefined) {
+        assistantMessage.reasoningProviderMetadata = turnReasoningMetadata;
       }
       session.push(assistantMessage);
 

@@ -364,8 +364,15 @@ export interface LlmTurnResult {
   usage: TurnUsage;
 }
 
-/** Called for each reasoning/thinking token so the UI can render it live. */
-export type ReasoningDeltaHandler = (text: string) => void;
+/**
+ * Called for each reasoning/thinking token so the UI can render it live, and
+ * for metadata-only reasoning parts (e.g. Anthropic's signature delta, which
+ * carries an empty text delta but the signature needed to replay the block).
+ */
+export type ReasoningDeltaHandler = (
+  text: string,
+  providerMetadata?: Record<string, unknown>,
+) => void;
 
 export interface LlmClient {
   streamTurn(
@@ -380,10 +387,23 @@ export interface LlmClient {
  * narrow structural type so the consumer is testable without the SDK runtime.
  */
 export type LlmStreamPart =
-  | { type: "text-delta"; text: string }
-  | { type: "reasoning-delta"; text: string }
+  | {
+      type: "text-delta";
+      text: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
+  | {
+      type: "reasoning-start" | "reasoning-delta" | "reasoning-end";
+      text?: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
   | { type: "error"; error: unknown }
-  | { type: string; text?: string; error?: unknown };
+  | {
+      type: string;
+      text?: string;
+      error?: unknown;
+      providerMetadata?: Record<string, unknown> | undefined;
+    };
 
 /**
  * Drains a stream of AI SDK parts, forwarding text and reasoning deltas to their
@@ -417,8 +437,13 @@ export async function consumeStreamParts(
       if (part.type === "text-delta" && part.text) {
         text += part.text;
         handlers.onDelta(part.text);
-      } else if (part.type === "reasoning-delta" && part.text) {
-        handlers.onReasoning?.(part.text);
+      } else if (
+        (part.type === "reasoning-start" || part.type === "reasoning-delta") &&
+        (part.text || part.providerMetadata)
+      ) {
+        // Metadata can arrive with an empty text delta (Anthropic's
+        // `signature_delta`) or on reasoning-start (redacted thinking).
+        handlers.onReasoning?.(part.text ?? "", part.providerMetadata);
       } else if (part.type === "error") {
         throw toStreamError(part.error);
       }
@@ -471,16 +496,22 @@ function safeParseJson(raw: string): unknown {
 export function toModelMessages(
   messages: Msg[],
   toolProtocol: "openai" | "text" = "openai",
-  opts: { preserveToolReasoning?: boolean } = {},
+  opts: {
+    preserveToolReasoning?: boolean;
+    /**
+     * "all" keeps `reasoning_content` on every assistant turn (Command Code /
+     * Beam requires the field on the whole history). "tool-loop" keeps it only
+     * inside the active user turn (official DeepSeek guidance: prior turns must
+     * omit it).
+     */
+    reasoningScope?: "all" | "tool-loop";
+  } = {},
 ): ModelMessage[] {
   const isTextMode = toolProtocol === "text";
   const preserveToolReasoning = opts.preserveToolReasoning === true;
-  // DeepSeek only accepts `reasoning_content` replayed inside the active tool
-  // loop; prior turns must omit it to save input tokens (official guidance).
-  // Skip ephemeral tail-injected context messages (`<runtime>`, `<scratchpad>`,
-  // etc.) so they do not mask the real active user turn.
+  const reasoningScope = opts.reasoningScope ?? "all";
   let lastUserIndex = -1;
-  if (preserveToolReasoning) {
+  if (preserveToolReasoning && reasoningScope === "tool-loop") {
     for (let idx = messages.length - 1; idx >= 0; idx--) {
       const candidate = messages[idx]!;
       if (candidate.role === "user" && !isEphemeralContextMessage(candidate)) {
@@ -489,9 +520,21 @@ export function toModelMessages(
       }
     }
   }
+  type AssistantPart =
+    | { type: "text"; text: string }
+    | { type: "reasoning"; text: string; providerOptions?: ProviderOptions }
+    | {
+        type: "tool-call";
+        toolCallId: string;
+        toolName: string;
+        input: unknown;
+        providerOptions?: ProviderOptions;
+      };
   const out: ModelMessage[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
+    const reasoningInScope =
+      preserveToolReasoning && (reasoningScope === "all" || i > lastUserIndex);
     switch (m.role) {
       case "system":
         out.push({ role: "system", content: m.content });
@@ -514,8 +557,35 @@ export function toModelMessages(
         }
         break;
       case "assistant": {
+        const content = m.content ?? "";
         if (isTextMode || m.calls.length === 0) {
-          const content = m.content ?? "";
+          if (reasoningInScope) {
+            // DeepSeek-family providers require `reasoning_content` on EVERY
+            // earlier assistant turn, not just tool-call turns. Carry the
+            // field (empty when this turn never reasoned) so the wire
+            // transform can keep its presence.
+            const reasoning = m.reasoning ?? "";
+            if (!content.trim() && !reasoning.trim()) break;
+            const parts: AssistantPart[] = [{ type: "reasoning", text: reasoning }];
+            if (content) parts.push({ type: "text", text: content });
+            out.push({ role: "assistant", content: parts });
+            break;
+          }
+          if (m.reasoningProviderMetadata !== undefined) {
+            // Replay the provider-signed thinking block (Anthropic signature /
+            // redacted thinking). Text alone cannot be sent back: the provider
+            // validates the signature on every follow-up.
+            const parts: AssistantPart[] = [
+              {
+                type: "reasoning",
+                text: m.reasoning ?? "",
+                providerOptions: m.reasoningProviderMetadata as ProviderOptions,
+              },
+            ];
+            if (content) parts.push({ type: "text", text: content });
+            out.push({ role: "assistant", content: parts });
+            break;
+          }
           // OpenAI-compatible providers reject an assistant message with empty
           // content and no tool calls. Such a message (including whitespace-only
           // text) carries no information, so drop it (the empty-turn nudge path
@@ -524,26 +594,19 @@ export function toModelMessages(
           out.push({ role: "assistant", content });
           break;
         }
-        const parts: Array<
-          | { type: "text"; text: string }
-          | { type: "reasoning"; text: string }
-          | {
-              type: "tool-call";
-              toolCallId: string;
-              toolName: string;
-              input: unknown;
-            }
-        > = [];
+        const parts: AssistantPart[] = [];
         // `@ai-sdk/openai-compatible` converts a `reasoning` part into the
-        // wire-level `reasoning_content`, which DeepSeek requires to be echoed
-        // back on tool-call turns inside the same user turn.
-        if (
-          preserveToolReasoning &&
-          i > lastUserIndex &&
-          m.calls.length > 0 &&
-          m.reasoning
-        ) {
-          parts.push({ type: "reasoning", text: m.reasoning });
+        // wire-level `reasoning_content`. Keep it on every assistant turn for
+        // DeepSeek-family providers, including turns that never reasoned (the
+        // wire transform fills an empty string so presence is preserved).
+        if (reasoningInScope) {
+          parts.push({ type: "reasoning", text: m.reasoning ?? "" });
+        } else if (m.reasoningProviderMetadata !== undefined) {
+          parts.push({
+            type: "reasoning",
+            text: m.reasoning ?? "",
+            providerOptions: m.reasoningProviderMetadata as ProviderOptions,
+          });
         }
         if (m.content) {
           parts.push({ type: "text", text: m.content });
@@ -554,6 +617,9 @@ export function toModelMessages(
             toolCallId: c.id,
             toolName: c.name,
             input: safeParseJson(c.arguments),
+            ...(c.providerMetadata !== undefined
+              ? { providerOptions: c.providerMetadata as ProviderOptions }
+              : {}),
           });
         }
         out.push({ role: "assistant", content: parts });
@@ -610,6 +676,42 @@ export function toModelMessages(
 }
 
 /**
+ * Ensures every assistant message in a wire request carries the provider's
+ * thinking field (`reasoning` for OpenRouter, `reasoning_content` for
+ * Command Code / DeepSeek-family gateways), renaming the other spelling when
+ * AI SDK emitted it. Presence matters across the whole history: providers
+ * reject a follow-up whose earlier assistant turn omits the field.
+ */
+export function applyAssistantReasoningField(
+  args: Record<string, unknown>,
+  field: "reasoning" | "reasoning_content",
+): Record<string, unknown> {
+  const rawMessages = args.messages;
+  if (!Array.isArray(rawMessages)) return args;
+  const other = field === "reasoning" ? "reasoning_content" : "reasoning";
+  args.messages = rawMessages.map((message) => {
+    if (
+      message === null ||
+      typeof message !== "object" ||
+      (message as { role?: unknown }).role !== "assistant"
+    ) {
+      return message;
+    }
+    const copy: Record<string, unknown> = { ...(message as Record<string, unknown>) };
+    if (other in copy) {
+      const value = copy[other];
+      if ((copy[field] === undefined || copy[field] === "") && typeof value === "string") {
+        copy[field] = value;
+      }
+      delete copy[other];
+    }
+    if (!(field in copy)) copy[field] = "";
+    return copy;
+  });
+  return args;
+}
+
+/**
  * Creates a Vercel AI SDK Core v6 LLM client. Uses native provider transports
  * for direct Anthropic, OpenAI, and Google Gemini endpoints and falls back to
  * the OpenAI-compatible transport for every other provider/proxy.
@@ -626,6 +728,22 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
   const effectiveEndpoint = openCode
     ? resolveOpenCodeBaseUrl(settings.endpoint_url, transport)
     : settings.endpoint_url;
+  const providerName = (settings.provider ?? "").trim().toLowerCase();
+  const officialDeepSeek =
+    providerName === "deepseek" ||
+    (providerName === "custom" &&
+      (settings.compat_provider ?? "").trim().toLowerCase() === "deepseek");
+  const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
+  const reasoningScope: "all" | "tool-loop" = officialDeepSeek
+    ? "tool-loop"
+    : "all";
+  const assistantReasoningField: "reasoning" | "reasoning_content" | null =
+    preserveToolReasoning && reasoningScope === "all" && transport === "openai-compatible"
+      ? providerName === "openrouter" ||
+        (endpointHostname(settings.endpoint_url) ?? "").includes("openrouter.ai")
+        ? "reasoning"
+        : "reasoning_content"
+      : null;
 
   let model: LanguageModel;
   if (transport === "anthropic") {
@@ -664,6 +782,18 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       // (including cache reads) on streaming responses; local endpoints may reject
       // it, so it is enabled only for non-custom providers.
       ...(settings.provider !== "custom" ? { includeUsage: true } : {}),
+      // Providers such as Beam reject a follow-up with
+      // `Missing required parameter: 'messages[N].reasoning_content'` when ANY
+      // assistant turn omits it. AI SDK drops an empty reasoning part, so patch
+      // every assistant message missing the field to `""` before the request is
+      // sent.
+      ...(assistantReasoningField !== null
+        ? {
+            transformRequestBody: (args: Record<string, unknown>) => {
+              return applyAssistantReasoningField(args, assistantReasoningField);
+            },
+          }
+        : {}),
     });
     model = provider.chatModel(settings.model);
   }
@@ -677,13 +807,13 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       : buildNativeProviderOptions(settings, transport);
   const hasProviderOptions =
     providerOptions !== undefined && Object.keys(providerOptions).length > 0;
-  const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
 
   return {
     async streamTurn(req, onDelta, onReasoning) {
       const hasTools = Object.keys(req.tools).length > 0;
       const baseMessages = toModelMessages(req.messages, settings.tool_protocol, {
         preserveToolReasoning,
+        reasoningScope,
       });
       const messages =
         transport === "anthropic"
@@ -779,6 +909,9 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
           typeof tc.input === "string"
             ? tc.input
             : JSON.stringify(tc.input ?? {}),
+        ...(tc.providerMetadata !== undefined
+          ? { providerMetadata: tc.providerMetadata as Record<string, unknown> }
+          : {}),
       }));
 
       const cachedInputTokens =

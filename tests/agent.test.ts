@@ -237,6 +237,52 @@ describe("run lifecycle", () => {
     );
     expect(logged.some((entry) => entry.type === "auditor_result" && entry.passed === false)).toBe(true);
   });
+
+  it("retains reasoning on assistant turns that make no tool calls", async () => {
+    const { run, session } = setup({
+      llmClient: {
+        async streamTurn(_req, onDelta, onReasoning) {
+          onReasoning?.("I should answer directly.");
+          onReasoning?.("", { anthropic: { signature: "sig-1" } });
+          onDelta?.("Done.");
+          return answer("Done.");
+        },
+      },
+    });
+    expect((await run()).endReason).toBe("completed");
+    const assistant = session.messages.find((m) => m.role === "assistant");
+    expect(assistant).toMatchObject({
+      role: "assistant",
+      content: "Done.",
+      reasoning: "I should answer directly.",
+      reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+    });
+  });
+
+  it("forwards metadata-only reasoning deltas (Anthropic signature / redacted thinking)", async () => {
+    const seen: Array<{ text: string; metadata?: Record<string, unknown> }> = [];
+    const parts: LlmStreamPart[] = [
+      { type: "reasoning-start", providerMetadata: { anthropic: { redactedData: "redacted" } } },
+      { type: "reasoning-delta", text: "thinking" },
+      { type: "reasoning-delta", text: "", providerMetadata: { anthropic: { signature: "sig-1" } } },
+    ];
+    const stream: AsyncIterable<LlmStreamPart> = {
+      async *[Symbol.asyncIterator]() {
+        for (const part of parts) yield part;
+      },
+    };
+    await consumeStreamParts(stream, {
+      onDelta: () => undefined,
+      onReasoning: (text, metadata) => {
+        seen.push({ text, ...(metadata !== undefined ? { metadata } : {}) });
+      },
+    });
+    expect(seen).toEqual([
+      { text: "", metadata: { anthropic: { redactedData: "redacted" } } },
+      { text: "thinking" },
+      { text: "", metadata: { anthropic: { signature: "sig-1" } } },
+    ]);
+  });
 });
 
 describe("apply_patch checkpoint integration", () => {

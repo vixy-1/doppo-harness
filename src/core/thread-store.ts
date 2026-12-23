@@ -141,6 +141,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Keeps provider metadata (reasoning signatures, thought signatures) JSON-safe. */
+function sanitizeProviderMetadata(
+  raw: unknown,
+): Record<string, unknown> | undefined {
+  if (!isRecord(raw)) return undefined;
+  try {
+    const cloned: unknown = JSON.parse(JSON.stringify(raw));
+    return isRecord(cloned) ? cloned : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function finiteNonNegative(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.floor(value)
@@ -218,14 +231,25 @@ function sanitizeMessages(raw: unknown): Msg[] {
       out.push(images ? { role, content: value.content, images } : { role, content: value.content });
     } else if (role === "assistant") {
       const calls: ToolCall[] = Array.isArray(value.calls)
-        ? value.calls.flatMap((call) =>
-            isRecord(call) &&
-            typeof call.id === "string" &&
-            typeof call.name === "string" &&
-            typeof call.arguments === "string"
-              ? [{ id: call.id, name: call.name, arguments: call.arguments }]
-              : [],
-          )
+        ? value.calls.flatMap((call) => {
+            if (
+              !isRecord(call) ||
+              typeof call.id !== "string" ||
+              typeof call.name !== "string" ||
+              typeof call.arguments !== "string"
+            ) {
+              return [];
+            }
+            const providerMetadata = sanitizeProviderMetadata(call.providerMetadata);
+            return [
+              {
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+                ...(providerMetadata !== undefined ? { providerMetadata } : {}),
+              },
+            ];
+          })
         : [];
       const assistantMsg: Extract<Msg, { role: "assistant" }> = {
         role: "assistant",
@@ -234,6 +258,12 @@ function sanitizeMessages(raw: unknown): Msg[] {
       };
       if (typeof value.reasoning === "string" && value.reasoning.length > 0) {
         assistantMsg.reasoning = value.reasoning;
+      }
+      const reasoningProviderMetadata = sanitizeProviderMetadata(
+        value.reasoningProviderMetadata,
+      );
+      if (reasoningProviderMetadata !== undefined) {
+        assistantMsg.reasoningProviderMetadata = reasoningProviderMetadata;
       }
       out.push(assistantMsg);
     } else if (role === "tool") {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ContextManager, estimateTokens, pruneOldToolOutputs, truncateHeadTail } from "../src/core/context-manager.js";
-import { toModelMessages } from "../src/core/llm-client.js";
+import { applyAssistantReasoningField, toModelMessages } from "../src/core/llm-client.js";
 import { Session } from "../src/core/session.js";
 import type { Msg } from "../src/core/types.js";
 
@@ -75,5 +75,122 @@ describe("model context", () => {
         output: { type: "content", value: [{ type: "text", text: "screenshot" }, { type: "file-data", mediaType: "image/png" }] },
       }],
     });
+  });
+
+  it("carries reasoning on every earlier assistant turn for DeepSeek-family providers", () => {
+    const messages: Msg[] = [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "answer one", calls: [], reasoning: "thought one" },
+      { role: "user", content: "second" },
+      { role: "assistant", content: "answer two", calls: [] },
+      { role: "user", content: "third" },
+      {
+        role: "assistant", content: null, reasoning: "thought three",
+        calls: [{ id: "c1", name: "read_file", arguments: '{"path":"a.txt"}' }],
+      },
+    ];
+    const model = toModelMessages(messages, "openai", { preserveToolReasoning: true });
+    const assistants = model.filter((m) => m.role === "assistant");
+    expect(assistants).toHaveLength(3);
+    expect(assistants[0]).toMatchObject({
+      content: [{ type: "reasoning", text: "thought one" }, { type: "text", text: "answer one" }],
+    });
+    expect(assistants[1]).toMatchObject({
+      content: [{ type: "reasoning", text: "" }, { type: "text", text: "answer two" }],
+    });
+    expect(assistants[2]).toMatchObject({
+      content: [
+        { type: "reasoning", text: "thought three" },
+        { type: "tool-call", toolCallId: "c1", toolName: "read_file" },
+      ],
+    });
+  });
+
+  it("does not inject reasoning parts for providers that do not replay it", () => {
+    const model = toModelMessages([
+      { role: "assistant", content: "plain", calls: [], reasoning: "private thought" },
+    ]);
+    expect(model).toEqual([{ role: "assistant", content: "plain" }]);
+  });
+
+  it("keeps prior-turn reasoning out of DeepSeek's active tool loop scope", () => {
+    const model = toModelMessages(
+      [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old answer", calls: [], reasoning: "old thought" },
+        { role: "user", content: "now" },
+        {
+          role: "assistant", content: null, reasoning: "active thought",
+          calls: [{ id: "c1", name: "read_file", arguments: "{}" }],
+        },
+      ],
+      "openai",
+      { preserveToolReasoning: true, reasoningScope: "tool-loop" },
+    );
+    const assistants = model.filter((m) => m.role === "assistant");
+    expect(assistants[0]).toEqual({ role: "assistant", content: "old answer" });
+    expect(assistants[1]).toMatchObject({
+      content: [
+        { type: "reasoning", text: "active thought" },
+        { type: "tool-call", toolCallId: "c1" },
+      ],
+    });
+  });
+
+  it("replays provider-signed thinking blocks and signed tool calls", () => {
+    const model = toModelMessages([
+      {
+        role: "assistant", content: "answer", calls: [], reasoning: "think",
+        reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+      },
+      {
+        role: "assistant", content: null, reasoning: "plan",
+        reasoningProviderMetadata: { anthropic: { signature: "sig-2" } },
+        calls: [{
+          id: "c1", name: "read_file", arguments: "{}",
+          providerMetadata: { google: { thoughtSignature: "thought-1" } },
+        }],
+      },
+    ]);
+    expect(model[0]).toMatchObject({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "think", providerOptions: { anthropic: { signature: "sig-1" } } },
+        { type: "text", text: "answer" },
+      ],
+    });
+    expect(model[1]).toMatchObject({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "plan", providerOptions: { anthropic: { signature: "sig-2" } } },
+        {
+          type: "tool-call", toolCallId: "c1", toolName: "read_file",
+          providerOptions: { google: { thoughtSignature: "thought-1" } },
+        },
+      ],
+    });
+  });
+
+  it("normalizes the assistant reasoning field to each provider's spelling", () => {
+    const body = {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "a", reasoning_content: "thought" },
+        { role: "assistant", content: "b" },
+      ],
+    };
+    const deepseek = applyAssistantReasoningField(body, "reasoning_content");
+    expect(deepseek.messages).toEqual([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "a", reasoning_content: "thought" },
+      { role: "assistant", content: "b", reasoning_content: "" },
+    ]);
+    const openrouter = applyAssistantReasoningField(
+      { messages: [{ role: "assistant", content: "a", reasoning_content: "thought" }] },
+      "reasoning",
+    );
+    expect(openrouter.messages).toEqual([
+      { role: "assistant", content: "a", reasoning: "thought" },
+    ]);
   });
 });
