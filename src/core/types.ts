@@ -23,11 +23,17 @@ export type Msg =
       content: string | null;
       calls: ToolCall[];
       /**
-       * Accumulated reasoning/thinking text for this assistant turn. Only
-       * retained for tool-call turns (DeepSeek requires it be replayed inside
-       * the active tool loop); omitted otherwise.
+       * Accumulated reasoning/thinking text for this assistant turn. Retained
+       * for tool-call turns so reasoning-emitting OpenAI-compatible models
+       * (e.g. DeepSeek, Beam) can replay it inside the active tool loop;
+       * omitted otherwise.
        */
       reasoning?: string;
+      /**
+       * Model id that emitted `reasoning`, used to avoid replaying one model's
+       * reasoning payload to a different model after a mid-thread switch.
+       */
+      reasoningModel?: string;
     }
   | {
       role: "tool";

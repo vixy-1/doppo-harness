@@ -785,7 +785,7 @@ export function createGoToDefinitionTool(): HarnessTool<GoToDefinitionInput> {
   return {
     name: "go_to_definition",
     description:
-      "TypeScript/JavaScript のシンボル定義へジャンプする。path と1始まりの line、任意で1始まりの column または symbol を指定。ワークスペース相対パス・1始まりの行/列と3行コードスニペットを返す。",
+      "TS/JS シンボル定義解決の既定ツール（型定義追跡は grep/bash より常にこちら）。path・1始まり line（任意で column/symbol）から定義位置と3行スニペットを返す。",
     inputSchema: GoToDefinitionInputSchema,
     async execute(args, ctx) {
       try {
@@ -887,7 +887,7 @@ export function createFindReferencesTool(): HarnessTool<FindReferencesInput> {
   return {
     name: "find_references",
     description:
-      "TypeScript/JavaScript のシンボル参照を検索する。path と1始まりの line、任意で1始まりの column または symbol、limit（既定40・最大100）を指定。ワークスペース相対の path:line:col、定義には [def]、該当行テキストを返す。",
+      "TS/JS シンボル参照検索の既定ツール（呼び出し元追跡は grep/bash より常にこちら）。path・1始まり line（任意で column/symbol/limit）から参照一覧と [def] を返す。",
     inputSchema: FindReferencesInputSchema,
     async execute(args, ctx) {
       try {

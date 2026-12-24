@@ -194,4 +194,100 @@ describe("HTTP run and storage integration", () => {
     expect(after.status).toBe(200);
     expect(fs.readFileSync(path.join(source, "a.txt"), "utf8")).toBe("A\n");
   });
+
+  it("syncs checkpoint rollback immediately to Source in AUTO APPLY mode and preserves external Source conflicts", async () => {
+    const sourceDir = path.join(root, "source-repo");
+    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, "existing.txt"), "original\n");
+
+    let step = 0;
+    const { app, state } = makeApp(() => ({
+      async streamTurn() {
+        step += 1;
+        if (step === 1) {
+          return {
+            text: "",
+            toolCalls: [{ id: "r1", name: "read_file", arguments: '{"path":"existing.txt"}' }],
+            usage,
+          };
+        }
+        if (step === 2) {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "e1",
+                name: "edit_file",
+                arguments: JSON.stringify({
+                  path: "existing.txt",
+                  search: "original",
+                  replace: "updated",
+                }),
+              },
+              {
+                id: "w1",
+                name: "write_file",
+                arguments: JSON.stringify({ path: "created.txt", content: "new file\n" }),
+              },
+            ],
+            usage,
+          };
+        }
+        return final;
+      },
+    }));
+
+    expect(state.workspace.selectDirectory(sourceDir).ok).toBe(true);
+    expect((await app.request("/api/workspace/apply-mode", post({ mode: "auto" }))).status).toBe(200);
+
+    const runRes = await app.request("/api/run", post({ text: "Update existing and create new file" }));
+    expect(runRes.status).toBe(200);
+    await events(runRes);
+
+    // AUTO APPLY mirrored both changes to Source.
+    expect(fs.readFileSync(path.join(sourceDir, "existing.txt"), "utf8")).toBe("updated\n");
+    expect(fs.existsSync(path.join(sourceDir, "created.txt"))).toBe(true);
+
+    // Roll back the mutating turn checkpoint: Source immediately reflects both restore & deletion.
+    const cpsBody = (await (await app.request("/api/checkpoints")).json()) as {
+      checkpoints: Array<{ id: string }>;
+    };
+    expect(cpsBody.checkpoints.length).toBeGreaterThan(0);
+
+    const rbRes = await app.request(`/api/checkpoints/${cpsBody.checkpoints[0]!.id}/rollback`, post());
+    expect(rbRes.status).toBe(200);
+    const rbBody = (await rbRes.json()) as {
+      ok: boolean;
+      sourceSync: { mode: string; synced: string[]; conflicts: Array<{ path: string }> };
+    };
+    expect(rbBody.ok).toBe(true);
+    expect(rbBody.sourceSync.mode).toBe("synced");
+    expect(rbBody.sourceSync.synced).toEqual(expect.arrayContaining(["existing.txt", "created.txt"]));
+    expect(fs.readFileSync(path.join(sourceDir, "existing.txt"), "utf8")).toBe("original\n");
+    expect(fs.existsSync(path.join(sourceDir, "created.txt"))).toBe(false);
+
+    // Run again, then externally modify Source before rollback -> conflict preserved safely.
+    step = 0;
+    const run2 = await app.request("/api/run", post({ text: "Update again" }));
+    await events(run2);
+    expect(fs.readFileSync(path.join(sourceDir, "existing.txt"), "utf8")).toBe("updated\n");
+    fs.writeFileSync(path.join(sourceDir, "existing.txt"), "human manual edit\n");
+
+    const cps2 = (await (await app.request("/api/checkpoints")).json()) as {
+      checkpoints: Array<{ id: string }>;
+    };
+    const rb2 = await app.request(`/api/checkpoints/${cps2.checkpoints[0]!.id}/rollback`, post());
+    expect(rb2.status).toBe(200);
+    const rb2Body = (await rb2.json()) as {
+      ok: boolean;
+      sourceSync: { mode: string; synced: string[]; conflicts: Array<{ path: string }> };
+    };
+    expect(rb2Body.ok).toBe(true);
+    expect(rb2Body.sourceSync.mode).toBe("conflict");
+    expect(rb2Body.sourceSync.conflicts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: "existing.txt" })]),
+    );
+    expect(fs.readFileSync(path.join(sourceDir, "existing.txt"), "utf8")).toBe("human manual edit\n");
+    expect(fs.existsSync(path.join(sourceDir, "created.txt"))).toBe(false);
+  });
 });

@@ -1,13 +1,17 @@
 "use strict";
 
 /**
- * doppo — Multi-pass WebGL2 HDR Atmospheric Horizon Renderer (v4)
- * Renders an original, cinema-grade nocturnal dusk vista (deep obsidian zenith,
- * moody blue-hour petrol-teal sky with slow-drifting clouds, low-exposure
- * burnt-amber afterglow, out-of-focus coastal headland bay silhouette & faint
- * shoreline reflection dissolving into velvet pitch black) through a 3-stage
- * anisotropic Kawase optical bokeh pipeline + ACES Filmic tone mapping +
- * tight workspace-centered midnight-indigo bloom beneath the composer.
+ * doppo — Multi-pass WebGL2 Oklab Mesh-Node Atmospheric Renderer (v6)
+ * Renders a restrained, deeply defocused abstract nocturnal light field using
+ * perceptually uniform Oklab blending over distance-attenuated radial light
+ * pools (no uniform horizontal stripes, no figurative clouds/ridges/water):
+ *  - Obsidian ground (#0a0b07) covering top 0–28% and middle-lower 55–74%
+ *  - Left-to-center weighted petrol-teal (#013147–#033045 at ~38%) melting
+ *    through Oklab into burnt-orange afterglow (#6f3704 / #622c02 at 46–49%),
+ *    radially decaying to ~1/3 brightness toward the right edge and to #0a0b07 by 55%
+ *  - Center-right weighted cobalt bloom rising from ~76–80% to ~#1a307b at the bottom
+ * Uses an 8% overscanned offscreen pipeline so heavy optical bokeh never leaks
+ * bright edge artifacts at viewport borders.
  *
  * Zero external dependencies. Automatically pauses in hidden tabs, non-horizon
  * themes, custom wallpapers, and `prefers-reduced-motion: reduce`.
@@ -28,7 +32,9 @@
     }
   `;
 
-  // Pass 1: Linear HDR moody blue-hour sky + drifting dusk clouds + coastal headland bay + whisper water glint
+  // Pass 1: Overscanned Oklab radial mesh-gradient light field (horizon band + bottom cobalt pool).
+  // Renders 16% wider/taller (8% overscan per side) so Pass 2..4 blur kernels stay strictly inside
+  // valid image data and never produce bright edge clamping artifacts.
   const SCENE_FRAG_SRC = `#version 300 es
     precision highp float;
     in vec2 vUv;
@@ -38,146 +44,131 @@
     uniform vec2 uResolution;
     uniform float uCenterX;
 
+    const float OVERSCAN = 1.16;
+
     float sq(float x) { return x * x; }
 
-    float hash11(float p) {
-      p = fract(p * 0.1031);
-      p *= p + 33.33;
-      p *= p + p;
-      return fract(p);
+    vec3 srgbToLinear(vec3 c) {
+      return pow(max(c, vec3(0.0)), vec3(2.2));
     }
 
-    float hash21(vec2 p) {
-      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-      p3 += dot(p3, p3.yzx + 33.33);
-      return fract((p3.x + p3.y) * p3.z);
+    vec3 linearToOklab(vec3 c) {
+      float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+      float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+      float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+      float l_ = pow(max(l, 0.0), 1.0 / 3.0);
+      float m_ = pow(max(m, 0.0), 1.0 / 3.0);
+      float s_ = pow(max(s, 0.0), 1.0 / 3.0);
+      return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+      );
     }
 
-    float noise1D(float x) {
-      float i = floor(x);
-      float f = fract(x);
-      float u = f * f * (3.0 - 2.0 * f);
-      return mix(hash11(i), hash11(i + 1.0), u);
+    vec3 oklabToLinear(vec3 lab) {
+      float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+      float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+      float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+      float l = l_ * l_ * l_;
+      float m = m_ * m_ * m_;
+      float s = s_ * s_ * s_;
+      return max(vec3(
+         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+      ), vec3(0.0));
     }
 
-    float noise2D(vec2 p) {
-      vec2 i = floor(p);
-      vec2 f = fract(p);
-      vec2 u = f * f * (3.0 - 2.0 * f);
-      float a = hash21(i);
-      float b = hash21(i + vec2(1.0, 0.0));
-      float c = hash21(i + vec2(0.0, 1.0));
-      float d = hash21(i + vec2(1.0, 1.0));
-      return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    }
-
-    float fbm2(vec2 p) {
-      float v = 0.0;
-      float a = 0.5;
-      mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-      for (int i = 0; i < 4; i++) {
-        v += a * noise2D(p);
-        p = rot * p * 2.04 + vec2(17.1, 31.7);
-        a *= 0.5;
-      }
-      return v;
-    }
-
-    // Gentle asymmetric coastal headland sloping into an open twilight bay near workspace center
-    float ridgeProfile(float x, float centerX) {
-      float rel = x - centerX;
-      float bayOpening = 1.0 - 0.88 * exp(-sq((rel + 0.02) / 0.34));
-      float farMass =
-        0.016 * noise1D(x * 3.4 + 1.8) +
-        0.008 * noise1D(x * 7.8 + 4.5) +
-        0.003 * noise1D(x * 16.0 + 9.2);
-      float leftHeadland = 0.024 * smoothstep(-0.08, -0.54, rel);
-      float rightCape = 0.019 * smoothstep(0.18, 0.56, rel);
-      return (farMass * bayOpening + leftHeadland + rightCape) * 0.85;
-    }
-
-    vec3 evalSky(vec2 uv, float dy, float centerX, float t) {
-      float relX = uv.x - centerX;
-      // Natural horizontal light envelope: cradles the workspace vista and dissolves softly into dark flanks
-      float vistaEnv = 0.24 + 0.76 * exp(-sq((relX + 0.03) / 0.44));
-      float sunX = centerX - 0.08;
-      float dxSun = uv.x - sunX;
-
-      // Deep velvety obsidian zenith
-      vec3 col = vec3(0.0008, 0.0009, 0.0010);
-
-      // 1. Moody nocturnal blue-hour petrol-teal sky (peak ~#103d5a, fades to obsidian by dy=0.25)
-      float blueBand = exp(-sq((dy - 0.112) / 0.078)) * smoothstep(0.010, 0.078, dy) * vistaEnv;
-      float tealMist = exp(-sq((dy - 0.064) / 0.042)) * smoothstep(0.015, 0.055, dy) * vistaEnv;
-      float upperTail = exp(-dy * 12.5) * smoothstep(0.04, 0.14, dy) * (0.35 + 0.65 * vistaEnv);
-
-      col += vec3(0.0009, 0.038, 0.072) * blueBand;
-      col += vec3(0.006,  0.025, 0.033) * tealMist;
-      col += vec3(0.0005, 0.0065, 0.0145) * upperTail;
-
-      // 2. Low-exposure photographic burnt-amber sunset band (peak ~#8f4f1b, zero neon, zero mud)
-      float sunAz = 0.24 + 0.76 * exp(-sq(dxSun / 0.36));
-      float sunCoreAz = exp(-sq(dxSun / 0.22));
-
-      float warmMain = exp(-sq((dy - 0.013) / 0.027)) * sunAz;
-      float warmCore = exp(-sq((dy - 0.007) / 0.012)) * (0.28 + 0.72 * sunCoreAz);
-      float warmHaze = exp(-sq((dy - 0.035) / 0.025)) * sunAz;
-
-      col += vec3(0.185, 0.054, 0.0015) * warmMain;
-      col += vec3(0.220, 0.072, 0.0020) * warmCore;
-      col += vec3(0.035, 0.024, 0.0070) * warmHaze;
-
-      // 3. Organic drifting dusk cloud wisps (subtle dark texture + soft amber under-rim)
-      float cloudBand = smoothstep(0.018, 0.072, dy) * smoothstep(0.24, 0.092, dy);
-      if (cloudBand > 0.001) {
-        vec2 cUv = vec2(uv.x * 2.8 - t * 0.004, dy * 14.5 + t * 0.001);
-        float c1 = fbm2(cUv);
-        float c2 = fbm2(vec2(uv.x * 5.6 + 3.7 - t * 0.007, dy * 24.0 - 1.1));
-        float cloud = smoothstep(0.42, 0.76, c1 * 0.62 + c2 * 0.38) * cloudBand * vistaEnv;
-        float underLit = exp(-dy * 18.0) * (0.35 + 0.65 * sunCoreAz);
-        col = mix(col, col * vec3(0.50, 0.58, 0.66) + vec3(0.0015, 0.0040, 0.0075), cloud * 0.46);
-        col += vec3(0.078, 0.025, 0.003) * underLit * cloud;
-      }
-
-      return col;
+    // Distance-attenuated anisotropic Gaussian radial pool
+    float radialNode(vec2 p, vec2 center, vec2 radii) {
+      vec2 d = (p - center) / radii;
+      return exp(-dot(d, d));
     }
 
     void main() {
-      vec2 uv = vUv;
-      float t = uTime;
-      float horizonY = 0.505;
-      float dy = uv.y - horizonY;
+      // Map overscanned texture coordinates back to viewport coordinates [0..1] (extending to -0.08..1.08)
+      vec2 uv = (vUv - 0.5) * OVERSCAN + 0.5;
+      float aspect = uResolution.x / max(uResolution.y, 1.0);
 
-      float ridge = ridgeProfile(uv.x, uCenterX);
-      float farRidge = horizonY + ridge;
-      vec3 col = vec3(0.0007, 0.0008, 0.0008);
+      // Preserve left-to-right radial falloff cleanly across both portrait (0.815) and landscape (1.6+) viewports.
+      // Shift slightly with workspace center on wide screens so the composition still balances the shell.
+      float centerBias = (uCenterX - 0.5) * 0.45;
+      float xNorm = uv.x - centerBias;
+      // On wide screens, gently narrow relative horizontal spread slightly so light stays a pool, never a flat stripe.
+      float hScale = mix(1.0, 0.88, clamp((aspect - 0.85) / 0.9, 0.0, 1.0));
 
-      if (uv.y >= horizonY) {
-        col = evalSky(uv, dy, uCenterX, t);
-        float ridgeMask = smoothstep(farRidge + 0.005, farRidge - 0.003, uv.y);
-        col = mix(col, vec3(0.0008, 0.0008, 0.0008), ridgeMask);
-      } else {
-        // Dark nocturnal sea with whisper-soft amber shoreline reflection right under the open bay
-        float depth = max(0.0015, -dy);
-        float persp = 1.0 / (depth + 0.036);
-        float r1 = noise2D(vec2(uv.x * 16.0, persp * 1.4 - t * 0.16));
-        float r2 = noise2D(vec2(uv.x * 34.0 + 3.1, persp * 2.6 + t * 0.11));
-        float wave = (r1 * 0.65 + r2 * 0.35) - 0.5;
-        float refDy = clamp(depth * 0.55 + wave * 0.010, 0.002, 0.10);
-        vec3 reflected = evalSky(vec2(uv.x + wave * 0.016, horizonY + refDy), refDy, uCenterX, t);
+      float breath = 1.0 + 0.015 * sin(uTime * 0.20);
+      float driftY = 0.002 * sin(uTime * 0.14);
+      vec2 p = vec2(xNorm, uv.y + driftY);
 
-        float bayCorridor = smoothstep(0.020, 0.003, ridge);
-        float streak = smoothstep(0.36, 0.78, r1 * 0.55 + r2 * 0.45);
-        float waterFade = exp(-depth * 42.0) * smoothstep(0.0, 0.006, depth);
-        float k = bayCorridor * waterFade * (0.20 + 0.58 * streak);
-        col += reflected * vec3(0.24, 0.20, 0.14) * k;
-      }
+      // Reference palette converted to Oklab for mud-free perceptual mixing
+      vec3 labBase   = linearToOklab(srgbToLinear(vec3(10.0, 11.0,  7.0) / 255.0)); // #0a0b07
+      vec3 labTeal   = linearToOklab(srgbToLinear(vec3( 0.0, 50.0, 72.0) / 255.0)); // #003248 (y=38% pure deep petrol)
+      vec3 labMist   = linearToOklab(srgbToLinear(vec3(26.0, 62.0, 70.0) / 255.0)); // #1a3e46 (y=42% slate-teal mist)
+      vec3 labOlive  = linearToOklab(srgbToLinear(vec3(74.0, 68.0, 50.0) / 255.0)); // #4a4432 (y=45% warm dusk bridge)
+      vec3 labAmber  = linearToOklab(srgbToLinear(vec3(128.0, 64.0,  4.0) / 255.0)); // #804004 (y=47% luminous dark orange)
+      vec3 labEmber  = linearToOklab(srgbToLinear(vec3(120.0, 48.0,  1.0) / 255.0)); // #783001 (y=49% deep burnt orange)
+      vec3 labCobalt = linearToOklab(srgbToLinear(vec3( 26.0, 49.0, 125.0) / 255.0)); // #1a317d (y=98% bottom royal blue)
+      vec3 labIndigo = linearToOklab(srgbToLinear(vec3( 22.0, 41.0, 102.0) / 255.0)); // #162966 (y=82-88% rising right pool)
 
-      outColor = vec4(max(col, 0.0), 1.0);
+      // --- Zone 1: Left-to-center anchored horizon light pools (screen height 30–52%, uv.y 0.70..0.48) ---
+      // Peaks around x=0.18..0.34, radially decaying to ~1/3 brightness at x=0.95 and organically into #0a0b07 by y=55%.
+      float tealMask = smoothstep(0.515, 0.585, p.y);
+      float wTealMain = radialNode(p, vec2(0.16, 0.620), vec2(0.54 * hScale, 0.088)) * tealMask;
+      float wTealMid  = radialNode(p, vec2(0.38, 0.614), vec2(0.38 * hScale, 0.072)) * tealMask * 0.28;
+      float wTeal = clamp((wTealMain + wTealMid) * breath, 0.0, 1.0);
+
+      // Luminous misty transition at y=42% (uv.y=0.58) and warm golden-olive bridge at y=45% (uv.y=0.55)
+      float wMist  = radialNode(p, vec2(0.19, 0.576), vec2(0.49 * hScale, 0.030)) * 0.76 * breath;
+      float wOlive = radialNode(p, vec2(0.24, 0.550), vec2(0.47 * hScale, 0.025)) * 0.86 * breath;
+
+      // Burnt-orange pool peaking at 47% (uv.y=0.526) on left-center (x=0.22..0.35), soft drop at far-left edge (x=0.05)
+      // and radial decay to ~1/3 brightness at right edge (x=0.95). No flat horizontal scissor at the bottom!
+      float leftSoftCut = smoothstep(-0.04, 0.17, p.x);
+      float dyA = p.y - 0.525;
+      float ryA = dyA > 0.0 ? 0.023 : 0.024;
+      float wAmberCore = exp(-(sq((p.x - 0.25) / (0.43 * hScale)) + sq(dyA / ryA)));
+      float wAmberMid  = exp(-(sq((p.x - 0.45) / (0.38 * hScale)) + sq(dyA / (ryA * 0.92)))) * 0.24;
+      float wAmber = clamp((wAmberCore + wAmberMid) * (0.40 + 0.60 * leftSoftCut) * breath, 0.0, 1.0);
+
+      // Pure burnt-orange heart at 48–49% (uv.y=0.511), fading organically via radial Gaussian to #0a0b07 by 55% (uv.y=0.45)
+      float dyE = p.y - 0.511;
+      float ryE = dyE > 0.0 ? 0.017 : 0.019;
+      float wEmber = clamp(
+        (exp(-(sq((p.x - 0.26) / (0.40 * hScale)) + sq(dyE / ryE))) +
+         exp(-(sq((p.x - 0.44) / (0.34 * hScale)) + sq(dyE / (ryE * 0.92)))) * 0.20) *
+        (0.24 + 0.76 * leftSoftCut) * breath,
+        0.0, 1.0
+      );
+
+      // Perceptually uniform Oklab layering for Zone 1
+      vec3 lab = mix(labBase, labTeal, wTeal);
+      lab = mix(lab, labMist, clamp(wMist, 0.0, 0.80));
+      lab = mix(lab, labOlive, clamp(wOlive, 0.0, 0.88));
+      lab = mix(lab, labAmber, clamp(wAmber * 0.96, 0.0, 1.0));
+      lab = mix(lab, labEmber, clamp(wEmber * 0.92, 0.0, 1.0));
+
+      // --- Zone 2: Center-right weighted bottom cobalt bloom (rising softly from ~76–80% down to 100%, uv.y 0.24..0.00) ---
+      // Leaves far-left bottom dark (#0c1017), pools warmly on right-center (x=0.52..0.82) around/above composer.
+      float bloomVerticalGate = smoothstep(0.36, 0.04, uv.y);
+      float rightBiasGate = smoothstep(0.02, 0.24, p.x);
+      float wBloomBottom = radialNode(p, vec2(0.55, 0.02), vec2(0.35 * hScale, 0.138)) * bloomVerticalGate;
+      float wBloomRight  = radialNode(p, vec2(0.79, 0.14), vec2(0.27 * hScale, 0.142)) * smoothstep(0.36, 0.07, uv.y);
+      float wBloomMid    = radialNode(p, vec2(0.37, 0.10), vec2(0.23 * hScale, 0.115)) * bloomVerticalGate * 0.62;
+      float wBloom = clamp((wBloomBottom * 0.96 + wBloomRight * 0.84 + wBloomMid) * (0.12 + 0.88 * rightBiasGate) * breath, 0.0, 1.0);
+      float wHalo  = clamp(radialNode(p, vec2(0.68, 0.16), vec2(0.42 * hScale, 0.175)) * smoothstep(0.38, 0.08, uv.y) * (0.10 + 0.90 * rightBiasGate) * 0.64, 0.0, 1.0);
+
+      lab = mix(lab, labIndigo, wHalo);
+      lab = mix(lab, labCobalt, wBloom);
+
+      // Output linear HDR light for physically smooth multi-pass bokeh in Passes 2–4
+      vec3 linearCol = oklabToLinear(lab);
+      outColor = vec4(max(linearCol, vec3(0.0)), 1.0);
     }
   `;
 
-  // Pass 2..4: Anisotropic 9-tap circular bokeh kernel (wide horizontal creaminess, controlled vertical bleed)
+  // Pass 2..4: Wide 9-tap circular bokeh kernel over the overscanned FBO
   const BLUR_FRAG_SRC = `#version 300 es
     precision highp float;
     in vec2 vUv;
@@ -196,60 +187,24 @@
       sum += texture(uTex, vUv + vec2(-o.x, -o.y)).rgb * 0.11;
       sum += texture(uTex, vUv + vec2( o.x * 1.65, 0.0)).rgb * 0.09;
       sum += texture(uTex, vUv + vec2(-o.x * 1.65, 0.0)).rgb * 0.09;
-      sum += texture(uTex, vUv + vec2(0.0,  o.y * 1.45)).rgb * 0.09;
-      sum += texture(uTex, vUv + vec2(0.0, -o.y * 1.45)).rgb * 0.09;
+      sum += texture(uTex, vUv + vec2(0.0,  o.y * 1.55)).rgb * 0.09;
+      sum += texture(uTex, vUv + vec2(0.0, -o.y * 1.55)).rgb * 0.09;
       outColor = vec4(sum, 1.0);
     }
   `;
 
-  // Pass 5: Full-res ACES Filmic composite + foreground silhouette grounding + tight centered indigo bloom + IGN dither
+  // Pass 5: Crop overscanned blurred light back to exact viewport, apply sRGB gamma + triangular IGN dither
   const COMPOSITE_FRAG_SRC = `#version 300 es
     precision highp float;
     in vec2 vUv;
     out vec4 outColor;
 
     uniform sampler2D uBokehTex;
-    uniform sampler2D uSharpTex;
     uniform vec2 uResolution;
     uniform float uCenterX;
     uniform float uTime;
 
-    float sq(float x) { return x * x; }
-
-    float hash11(float p) {
-      p = fract(p * 0.1031);
-      p *= p + 33.33;
-      p *= p + p;
-      return fract(p);
-    }
-
-    float noise1D(float x) {
-      float i = floor(x);
-      float f = fract(x);
-      float u = f * f * (3.0 - 2.0 * f);
-      return mix(hash11(i), hash11(i + 1.0), u);
-    }
-
-    float ridgeProfile(float x, float centerX) {
-      float rel = x - centerX;
-      float bayOpening = 1.0 - 0.88 * exp(-sq((rel + 0.02) / 0.34));
-      float farMass =
-        0.016 * noise1D(x * 3.4 + 1.8) +
-        0.008 * noise1D(x * 7.8 + 4.5) +
-        0.003 * noise1D(x * 16.0 + 9.2);
-      float leftHeadland = 0.024 * smoothstep(-0.08, -0.54, rel);
-      float rightCape = 0.019 * smoothstep(0.18, 0.56, rel);
-      return (farMass * bayOpening + leftHeadland + rightCape) * 0.85;
-    }
-
-    vec3 acesFilm(vec3 x) {
-      const float a = 2.51;
-      const float b = 0.03;
-      const float c = 2.43;
-      const float d = 0.59;
-      const float e = 0.14;
-      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-    }
+    const float OVERSCAN = 1.16;
 
     float ign(vec2 fragCoord) {
       vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
@@ -257,47 +212,15 @@
     }
 
     void main() {
-      vec2 uv = vUv;
-      float horizonY = 0.505;
-      vec3 bokeh = texture(uBokehTex, uv).rgb;
-      vec3 sharp = texture(uSharpTex, uv).rgb;
+      // Crop inner viewport out of the overscanned bokeh buffer (zero border clamping artifacts)
+      vec2 sampleUv = (vUv - 0.5) / OVERSCAN + 0.5;
+      vec3 hdr = texture(uBokehTex, sampleUv).rgb;
 
-      // Creamy prime-lens optical bokeh blend
-      vec3 hdr = mix(bokeh, sharp, 0.14);
+      // Exact obsidian floor #0a0b07 (prevents 8-bit FBO quantization drift on GPUs without float FBO)
+      vec3 floorLinear = vec3(0.00080, 0.00099, 0.00037);
+      hdr = max(hdr, floorLinear);
 
-      // Soft foreground silhouette grounding below horizon so y=0.55..0.76 stays velvety pitch black
-      float ridge = ridgeProfile(uv.x, uCenterX);
-      float groundCut = smoothstep(horizonY + ridge * 0.45 - 0.055, horizonY + ridge * 0.45 + 0.008, uv.y);
-      float bayAllow = smoothstep(0.018, 0.003, ridge) * 0.36;
-      float darkFloor = mix(0.08 + bayAllow * smoothstep(horizonY - 0.08, horizonY - 0.01, uv.y), 1.0, groundCut);
-      hdr *= darkFloor;
-
-      // Velvety obsidian floor
-      hdr = max(hdr, vec3(0.0009, 0.0010, 0.0010));
-
-      // Tight, velvety workspace-centered midnight-indigo bloom hugging the bottom composer
-      float aspect = uResolution.x / max(uResolution.y, 1.0);
-      vec2 bPos = vec2((uv.x - uCenterX) * min(aspect * 0.62, 1.25), uv.y - 0.035);
-      float breath = 1.0 + 0.025 * sin(uTime * 0.35);
-
-      float heart = exp(-(sq(bPos.x / 0.24) + sq(bPos.y / 0.085)));
-      float body  = exp(-(sq(bPos.x / 0.39) + sq(bPos.y / 0.135)));
-      float halo  = exp(-(sq(bPos.x / 0.56) + sq(bPos.y / 0.185)));
-
-      vec3 indigo =
-        vec3(0.0052, 0.0145, 0.0780) * heart +
-        vec3(0.0030, 0.0085, 0.0460) * body +
-        vec3(0.0013, 0.0038, 0.0210) * halo;
-      hdr += indigo * breath;
-
-      // Natural optical lens vignette
-      vec2 vPos = (uv - vec2(uCenterX * 0.45 + 0.275, 0.48)) * vec2(1.20, 1.15);
-      float vig = 1.0 - smoothstep(0.42, 1.22, dot(vPos, vPos)) * 0.45;
-      hdr *= vig;
-
-      // ACES Filmic tone mapping
-      vec3 mapped = acesFilm(hdr * 1.08);
-      vec3 srgb = pow(max(mapped, vec3(1e-6)), vec3(1.0 / 2.2));
+      vec3 srgb = pow(max(hdr, vec3(0.0)), vec3(1.0 / 2.2));
 
       // Per-pixel triangular IGN dithering to eliminate 8-bit banding completely
       float n1 = ign(gl_FragCoord.xy);
@@ -495,7 +418,6 @@
     };
     const uComp = {
       bokehTex: gl.getUniformLocation(compProg, "uBokehTex"),
-      sharpTex: gl.getUniformLocation(compProg, "uSharpTex"),
       res: gl.getUniformLocation(compProg, "uResolution"),
       centerX: gl.getUniformLocation(compProg, "uCenterX"),
       time: gl.getUniformLocation(compProg, "uTime"),
@@ -560,6 +482,10 @@
         return;
       }
       const rect = ws.getBoundingClientRect();
+      if (rect.width < 10) {
+        targetCenterX = 0.5;
+        return;
+      }
       targetCenterX = Math.max(0.15, Math.min(0.85, (rect.left + rect.width * 0.5) / vw));
     }
 
@@ -598,7 +524,7 @@
       gl.uniform1f(uScene.centerX, currentCenterX);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Pass 2..4: Anisotropic 3-stage Kawase optical bokeh (wide horizontal creaminess, tight vertical bleed)
+      // Pass 2..4: Overscanned 3-stage optical bokeh over the Oklab mesh-gradient field
       gl.useProgram(blurProg);
       gl.uniform2f(uBlur.texel, 1.0 / halfW, 1.0 / halfH);
       gl.uniform1i(uBlur.tex, 0);
@@ -609,29 +535,26 @@
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboPing.fb);
       gl.bindTexture(gl.TEXTURE_2D, fboSharp.tex);
-      gl.uniform2f(uBlur.radius, 2.6 * scale, 1.45 * scale);
+      gl.uniform2f(uBlur.radius, 2.4 * scale, 1.3 * scale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboPong.fb);
       gl.bindTexture(gl.TEXTURE_2D, fboPing.tex);
-      gl.uniform2f(uBlur.radius, 5.6 * scale, 2.9 * scale);
+      gl.uniform2f(uBlur.radius, 4.8 * scale, 2.7 * scale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboPing.fb);
       gl.bindTexture(gl.TEXTURE_2D, fboPong.tex);
-      gl.uniform2f(uBlur.radius, 9.6 * scale, 4.4 * scale);
+      gl.uniform2f(uBlur.radius, 8.0 * scale, 4.5 * scale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Pass 5: Full-res ACES Filmic composite + foreground grounding + tight centered indigo bloom
+      // Pass 5: Full-res obsidian ground + melted horizon band + bottom cobalt bloom + IGN dither
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, width, height);
       gl.useProgram(compProg);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, fboPing.tex);
       gl.uniform1i(uComp.bokehTex, 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, fboSharp.tex);
-      gl.uniform1i(uComp.sharpTex, 1);
       gl.uniform2f(uComp.res, width, height);
       gl.uniform1f(uComp.centerX, currentCenterX);
       gl.uniform1f(uComp.time, timeSec);

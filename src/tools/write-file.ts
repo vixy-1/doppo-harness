@@ -36,7 +36,7 @@ export function createWriteFileTool(): HarnessTool<WriteFileInput> {
   return {
     name: "write_file",
     description:
-      "テキストをファイルに書き込む。親ディレクトリは自動で作成される。既存ファイルの場合はバックアップを作成し、構文エラー時はロールバックする。",
+      "ファイル新規作成・全文上書きの既定ツール（書き込みは bash より常にこちら）。親ディレクトリを自動作成し、既存時はバックアップ作成・構文エラー自動ロールバックを行う。",
     inputSchema: WriteFileInputSchema,
     async execute(args, ctx) {
       const dest = resolveSafePath(ctx.rootDir, args.path);

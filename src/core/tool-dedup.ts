@@ -102,6 +102,7 @@ export class ToolCallDeduplicator {
   private extractMutatedPaths(toolName: string, args: unknown): Set<string> | null {
     if (
       (toolName !== "edit_file" &&
+        toolName !== "edit_range" &&
         toolName !== "write_file" &&
         toolName !== "apply_patch") ||
       !args ||
@@ -116,6 +117,30 @@ export class ToolCallDeduplicator {
       record.path.trim()
     ) {
       return new Set([this.normalizePath(record.path)]);
+    }
+    if (toolName === "edit_range") {
+      if (Array.isArray(record.edits) && record.edits.length > 0) {
+        const defaultPath =
+          typeof record.path === "string" && record.path.trim()
+            ? record.path.trim()
+            : undefined;
+        const paths = new Set<string>();
+        for (const edit of record.edits) {
+          if (!edit || typeof edit !== "object") return null;
+          const itemPath = (edit as { path?: unknown }).path;
+          const resolved =
+            typeof itemPath === "string" && itemPath.trim()
+              ? itemPath.trim()
+              : defaultPath;
+          if (!resolved) return null;
+          paths.add(this.normalizePath(resolved));
+        }
+        return paths.size > 0 ? paths : null;
+      }
+      if (typeof record.path === "string" && record.path.trim()) {
+        return new Set([this.normalizePath(record.path)]);
+      }
+      return null;
     }
     if (toolName === "apply_patch" && Array.isArray(record.edits) && record.edits.length > 0) {
       const paths = new Set<string>();

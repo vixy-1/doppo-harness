@@ -1,7 +1,9 @@
 /**
  * Shared search/replace matching used by both `edit_file` and `apply_patch`.
- * Exact match is tried first, then a trailing-whitespace-insensitive fallback.
- * Ambiguous matches are rejected unless `replaceAll` is set.
+ * Exact match is tried first, then trailing-whitespace-insensitive line match,
+ * then unique leading-indentation-insensitive line match (with re-indentation
+ * of the replacement block to match the real file's indentation).
+ * Ambiguous matches are always rejected unless `replaceAll` is set.
  */
 
 export type SearchReplaceResult =
@@ -11,8 +13,20 @@ export type SearchReplaceResult =
       replaced: number;
       /** True when the match only succeeded by ignoring trailing whitespace. */
       trimmedFallback?: boolean;
+      /** True when the match only succeeded by absorbing leading indentation differences. */
+      indentFallback?: boolean;
+      /** 1-based [startLine, endLine] ranges actually matched for read-before-edit checks. */
+      matchedRanges?: Array<[number, number]>;
     }
-  | { ok: false; error: string; hints: string[] };
+  | {
+      ok: false;
+      error: string;
+      hints: string[];
+      /** Structured failure reason for local model-adaptive metrics. */
+      failureReason?: "not_found" | "ambiguous";
+      /** 1-based start line numbers when ambiguous (capped at 8). */
+      matchLines?: number[];
+    };
 
 export function countOccurrences(haystack: string, needle: string): number {
   if (!needle) return 0;
@@ -27,10 +41,6 @@ export function countOccurrences(haystack: string, needle: string): number {
   return count;
 }
 
-function trimEndLines(text: string): string[] {
-  return text.split("\n").map((line) => line.replace(/[ \t]+$/, ""));
-}
-
 /**
  * Fallback match ignoring trailing whitespace on each line. Returns the number of
  * matching line-ranges and, when unambiguous, the rewritten content.
@@ -40,16 +50,29 @@ function replaceByTrimmedLines(
   search: string,
   replace: string,
   replaceAll: boolean,
-): { count: number; updated: string | null } {
+): {
+  count: number;
+  updated: string | null;
+  matchLines: number[];
+  matchedRanges: Array<[number, number]>;
+} {
   const contentLines = content.split("\n");
-  const searchLines = trimEndLines(search);
+  const { searchLines, replaceLines, deleteLines } = normalizeLineBlockPair(
+    search,
+    replace,
+  );
+  // Never match an all-blank search block by stripping trailing whitespace.
+  if (!searchLines.some((line) => line.trim().length > 0)) {
+    return { count: 0, updated: null, matchLines: [], matchedRanges: [] };
+  }
+  const searchTrimmed = searchLines.map((line) => line.replace(/[ \t]+$/, ""));
   const matches: number[] = [];
 
-  for (let i = 0; i + searchLines.length <= contentLines.length; i++) {
+  for (let i = 0; i + searchTrimmed.length <= contentLines.length; i++) {
     let ok = true;
-    for (let j = 0; j < searchLines.length; j++) {
+    for (let j = 0; j < searchTrimmed.length; j++) {
       const line = contentLines[i + j]!.replace(/[ \t]+$/, "");
-      if (line !== searchLines[j]) {
+      if (line !== searchTrimmed[j]) {
         ok = false;
         break;
       }
@@ -58,23 +81,303 @@ function replaceByTrimmedLines(
       matches.push(i);
       if (replaceAll) {
         // Skip past the full matched range so replaceAll never splices overlapping lines.
-        i += searchLines.length - 1;
+        i += searchTrimmed.length - 1;
       }
     }
   }
 
-  if (matches.length === 0) return { count: 0, updated: null };
+  const matchLines = matches.slice(0, 8).map((idx) => idx + 1);
+  if (matches.length === 0) {
+    return { count: 0, updated: null, matchLines: [], matchedRanges: [] };
+  }
   if (!replaceAll && matches.length > 1) {
-    return { count: matches.length, updated: null };
+    return { count: matches.length, updated: null, matchLines, matchedRanges: [] };
   }
 
-  const replaceLines = replace.split("\n");
   const out = [...contentLines];
   const toApply = replaceAll ? matches : [matches[0]!];
+  const matchedRanges: Array<[number, number]> = toApply.map((idx) => [
+    idx + 1,
+    idx + searchTrimmed.length,
+  ]);
   for (let k = toApply.length - 1; k >= 0; k--) {
-    out.splice(toApply[k]!, searchLines.length, ...replaceLines);
+    if (deleteLines) {
+      out.splice(toApply[k]!, searchTrimmed.length);
+    } else {
+      out.splice(toApply[k]!, searchTrimmed.length, ...replaceLines);
+    }
   }
-  return { count: matches.length, updated: out.join("\n") };
+  return { count: matches.length, updated: out.join("\n"), matchLines, matchedRanges };
+}
+
+/**
+ * Normalizes a trailing single newline on line-oriented fallback matches so
+ * deleting or replacing whole lines (e.g. `search: "  foo()\n", replace: ""`)
+ * matches the line itself rather than requiring a blank line after it.
+ */
+function normalizeLineBlockPair(
+  search: string,
+  replace: string,
+): { searchLines: string[]; replaceLines: string[]; deleteLines: boolean } {
+  const hasSingleTrailingNewline =
+    search.endsWith("\n") && !search.endsWith("\n\n");
+  if (hasSingleTrailingNewline && replace === "") {
+    return {
+      searchLines: search.slice(0, -1).split("\n"),
+      replaceLines: [],
+      deleteLines: true,
+    };
+  }
+  if (hasSingleTrailingNewline && replace.endsWith("\n")) {
+    return {
+      searchLines: search.slice(0, -1).split("\n"),
+      replaceLines: replace.slice(0, -1).split("\n"),
+      deleteLines: false,
+    };
+  }
+  return {
+    searchLines: search.split("\n"),
+    replaceLines: replace.split("\n"),
+    deleteLines: false,
+  };
+}
+
+function leadingWhitespace(line: string): string {
+  const m = /^[ \t]*/.exec(line);
+  return m ? m[0] : "";
+}
+
+function indentVisualWidth(indent: string, tabWidth: number): number {
+  let width = 0;
+  for (let i = 0; i < indent.length; i++) {
+    width += indent.charCodeAt(i) === 9 ? tabWidth : 1;
+  }
+  return width;
+}
+
+function dedentWhitespace(indent: string, colsToRemove: number, tabWidth: number): string {
+  if (colsToRemove <= 0 || indent.length === 0) return indent;
+  let remaining = colsToRemove;
+  let end = indent.length;
+  while (end > 0 && remaining > 0) {
+    const ch = indent.charCodeAt(end - 1);
+    const w = ch === 9 ? tabWidth : 1;
+    remaining -= w;
+    end -= 1;
+  }
+  return indent.slice(0, end);
+}
+
+/**
+ * Re-indents `replaceLines` from `searchLines`'s indentation coordinate system
+ * into the real file's matched block indentation (`actualLines`).
+ * Preserves relative indentation inside multi-line blocks, handles space-width
+ * differences (e.g. 4-space search vs 2-space file) and tab/space style
+ * differences cleanly, and keeps blank lines free of trailing spaces.
+ */
+function reindentReplacementLines(
+  actualLines: readonly string[],
+  searchLines: readonly string[],
+  replaceLines: readonly string[],
+): string[] {
+  let anchorIdx = -1;
+  let minSearchWidth = Number.POSITIVE_INFINITY;
+  for (let j = 0; j < searchLines.length; j++) {
+    const sLine = searchLines[j]!;
+    if (sLine.trim().length === 0) continue;
+    const lead = leadingWhitespace(sLine);
+    const w = indentVisualWidth(lead, 2);
+    if (w < minSearchWidth) {
+      minSearchWidth = w;
+      anchorIdx = j;
+    }
+  }
+  if (anchorIdx === -1) {
+    return [...replaceLines];
+  }
+
+  const searchAnchorLead = leadingWhitespace(searchLines[anchorIdx]!);
+  const actualAnchorLead = leadingWhitespace(actualLines[anchorIdx]!);
+
+  // Detect tab vs space preference from the actual matched block.
+  let actualTabLines = 0;
+  let actualSpaceLines = 0;
+  for (const aLine of actualLines) {
+    if (aLine.trim().length === 0) continue;
+    const lead = leadingWhitespace(aLine);
+    if (lead.includes("\t")) actualTabLines += 1;
+    else if (lead.includes(" ")) actualSpaceLines += 1;
+  }
+  const actualUsesTabs = actualTabLines > 0 && actualSpaceLines === 0;
+
+  // Estimate per-level indent widths from positive deltas inside the matched block.
+  const searchDeltas: number[] = [];
+  const actualDeltas: number[] = [];
+  const searchAnchorCols = indentVisualWidth(searchAnchorLead, 2);
+  const actualAnchorCols = indentVisualWidth(actualAnchorLead, 2);
+  for (let j = 0; j < searchLines.length; j++) {
+    const sLine = searchLines[j]!;
+    if (sLine.trim().length === 0) continue;
+    const sd = indentVisualWidth(leadingWhitespace(sLine), 2) - searchAnchorCols;
+    const ad = indentVisualWidth(leadingWhitespace(actualLines[j]!), 2) - actualAnchorCols;
+    if (sd > 0) searchDeltas.push(sd);
+    if (ad > 0) actualDeltas.push(ad);
+  }
+  const searchUnit = searchDeltas.length > 0 ? Math.min(...searchDeltas) : 0;
+  const actualUnit = actualDeltas.length > 0 ? Math.min(...actualDeltas) : 0;
+  // When `searchLines` has no internal indent steps (e.g. single-line search),
+  // infer the model's space indent unit from `replaceLines`'s own positive
+  // deltas or from `searchAnchorLead` before falling back to 2.
+  const replaceDeltas: number[] = [];
+  for (const rLine of replaceLines) {
+    if (rLine.trim().length === 0) continue;
+    const rd = indentVisualWidth(leadingWhitespace(rLine), 2) - searchAnchorCols;
+    if (rd > 0) replaceDeltas.push(rd);
+  }
+  const replaceUnit = replaceDeltas.length > 0 ? Math.min(...replaceDeltas) : 0;
+  const inferredSearchUnit =
+    searchUnit > 0
+      ? searchUnit
+      : replaceUnit > 0
+        ? replaceUnit
+        : searchAnchorLead.length > 0 && !searchAnchorLead.includes("\t")
+          ? searchAnchorLead.length
+          : 2;
+  const tabWidth = actualUnit > 0 ? actualUnit : inferredSearchUnit;
+
+  return replaceLines.map((rLine) => {
+    if (rLine.trim().length === 0) return "";
+    const rLead = leadingWhitespace(rLine);
+    const rBody = rLine.slice(rLead.length);
+
+    if (rLead.startsWith(searchAnchorLead)) {
+      const extraLead = rLead.slice(searchAnchorLead.length);
+      if (extraLead.length === 0) {
+        return `${actualAnchorLead}${rBody}`;
+      }
+      if (actualUsesTabs) {
+        if (extraLead.includes("\t") && !extraLead.includes(" ")) {
+          return `${actualAnchorLead}${extraLead}${rBody}`;
+        }
+        const levels = Math.max(
+          1,
+          Math.round(indentVisualWidth(extraLead, inferredSearchUnit) / inferredSearchUnit),
+        );
+        return `${actualAnchorLead}${"\t".repeat(levels)}${rBody}`;
+      }
+      if (extraLead.includes("\t")) {
+        const spaceUnit = actualUnit > 0 ? actualUnit : 2;
+        const converted = extraLead.replace(/\t/g, " ".repeat(spaceUnit));
+        return `${actualAnchorLead}${converted}${rBody}`;
+      }
+      if (searchUnit > 0 && actualUnit > 0 && searchUnit !== actualUnit) {
+        const levels = Math.max(1, Math.round(extraLead.length / searchUnit));
+        return `${actualAnchorLead}${" ".repeat(levels * actualUnit)}${rBody}`;
+      }
+      return `${actualAnchorLead}${extraLead}${rBody}`;
+    }
+
+    const deltaCols =
+      indentVisualWidth(rLead, tabWidth) -
+      indentVisualWidth(searchAnchorLead, tabWidth);
+    if (deltaCols < 0) {
+      const adjustedLead = dedentWhitespace(
+        actualAnchorLead,
+        -deltaCols,
+        tabWidth,
+      );
+      return `${adjustedLead}${rBody}`;
+    }
+    if (deltaCols === 0) {
+      return `${actualAnchorLead}${rBody}`;
+    }
+    if (actualUsesTabs) {
+      const levels = Math.max(1, Math.round(deltaCols / inferredSearchUnit));
+      return `${actualAnchorLead}${"\t".repeat(levels)}${rBody}`;
+    }
+    return `${actualAnchorLead}${" ".repeat(deltaCols)}${rBody}`;
+  });
+}
+
+/**
+ * Strict leading/trailing indentation-insensitive line matcher.
+ * Compares each line by `line.trim()` ONLY (internal whitespace inside code or
+ * string literals is never collapsed), rejects all-blank searches and ambiguous
+ * multi-matches (returning exact 1-based line numbers), and re-indents the
+ * replacement block to match the real file's indentation.
+ */
+function replaceByIndentNormalizedLines(
+  content: string,
+  search: string,
+  replace: string,
+  replaceAll: boolean,
+): {
+  count: number;
+  updated: string | null;
+  matchLines: number[];
+  matchedRanges: Array<[number, number]>;
+} {
+  const { searchLines, replaceLines, deleteLines } = normalizeLineBlockPair(
+    search,
+    replace,
+  );
+  // Never match an all-blank search block by indentation.
+  if (!searchLines.some((line) => line.trim().length > 0)) {
+    return { count: 0, updated: null, matchLines: [], matchedRanges: [] };
+  }
+
+  const contentLines = content.split("\n");
+  const searchTrimmed = searchLines.map((line) => line.trim());
+  const matches: number[] = [];
+
+  for (let i = 0; i + searchTrimmed.length <= contentLines.length; i++) {
+    let ok = true;
+    for (let j = 0; j < searchTrimmed.length; j++) {
+      if (contentLines[i + j]!.trim() !== searchTrimmed[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matches.push(i);
+      if (replaceAll) {
+        i += searchTrimmed.length - 1;
+      }
+    }
+  }
+
+  const matchLines = matches.slice(0, 8).map((idx) => idx + 1);
+  if (matches.length === 0) {
+    return { count: 0, updated: null, matchLines: [], matchedRanges: [] };
+  }
+  if (!replaceAll && matches.length > 1) {
+    return { count: matches.length, updated: null, matchLines, matchedRanges: [] };
+  }
+
+  const out = [...contentLines];
+  const toApply = replaceAll ? matches : [matches[0]!];
+  const matchedRanges: Array<[number, number]> = toApply.map((idx) => [
+    idx + 1,
+    idx + searchTrimmed.length,
+  ]);
+  for (let k = toApply.length - 1; k >= 0; k--) {
+    const startIdx = toApply[k]!;
+    if (deleteLines) {
+      out.splice(startIdx, searchTrimmed.length);
+    } else {
+      const actualSlice = contentLines.slice(
+        startIdx,
+        startIdx + searchTrimmed.length,
+      );
+      const adjustedReplace = reindentReplacementLines(
+        actualSlice,
+        searchLines,
+        replaceLines,
+      );
+      out.splice(startIdx, searchTrimmed.length, ...adjustedReplace);
+    }
+  }
+  return { count: matches.length, updated: out.join("\n"), matchLines, matchedRanges };
 }
 
 function bigrams(text: string): Map<string, number> {
@@ -337,7 +640,12 @@ export function similarLineHints(
 
 /**
  * Applies a single search/replace to `content` (already normalized to LF).
- * Returns the rewritten content or a structured, user-facing error.
+ * Match tiers:
+ *   1. Exact substring match
+ *   2. Trailing-whitespace-insensitive line match (`trimmedFallback`)
+ *   3. Unique leading/trailing-indentation-insensitive line match (`indentFallback`)
+ *      with automatic re-indentation to match the real file
+ * Ambiguous multi-matches at any tier are rejected unless `replaceAll` is true.
  */
 export function applySearchReplace(
   content: string,
@@ -352,6 +660,8 @@ export function applySearchReplace(
         ok: false,
         error: `search text matched ${exactCount} locations. 複数箇所に一致したため、前後の文脈行を含めて一意に指定してください（または replace_all: true）。`,
         hints: [],
+        failureReason: "ambiguous",
+        matchLines: findMatchLineNumbers(content, search),
       };
     }
     const updated = replaceAll
@@ -361,24 +671,54 @@ export function applySearchReplace(
   }
 
   const trimmed = replaceByTrimmedLines(content, search, replace, replaceAll);
-  if (trimmed.count === 0) {
+  if (trimmed.count > 0) {
+    if (trimmed.count > 1 && !replaceAll) {
+      return {
+        ok: false,
+        error: `search text matched ${trimmed.count} locations. 複数箇所に一致したため、前後の文脈行を含めて一意に指定してください（または replace_all: true）。`,
+        hints: [],
+        failureReason: "ambiguous",
+        matchLines: trimmed.matchLines,
+      };
+    }
     return {
-      ok: false,
-      error: "search text not found. read_file で現在の内容を確認してください。",
-      hints: similarLineHints(content, search),
+      ok: true,
+      updated: trimmed.updated!,
+      replaced: replaceAll ? trimmed.count : 1,
+      trimmedFallback: true,
+      matchedRanges: trimmed.matchedRanges,
     };
   }
-  if (trimmed.count > 1 && !replaceAll) {
+
+  const indented = replaceByIndentNormalizedLines(
+    content,
+    search,
+    replace,
+    replaceAll,
+  );
+  if (indented.count > 0) {
+    if (indented.count > 1 && !replaceAll) {
+      return {
+        ok: false,
+        error: `search text matched ${indented.count} locations (indentation-normalized). 複数箇所に一致したため、前後の文脈行を含めて一意に指定してください（または replace_all: true）。`,
+        hints: [],
+        failureReason: "ambiguous",
+        matchLines: indented.matchLines,
+      };
+    }
     return {
-      ok: false,
-      error: `search text matched ${trimmed.count} locations. 複数箇所に一致したため、前後の文脈行を含めて一意に指定してください（または replace_all: true）。`,
-      hints: [],
+      ok: true,
+      updated: indented.updated!,
+      replaced: replaceAll ? indented.count : 1,
+      indentFallback: true,
+      matchedRanges: indented.matchedRanges,
     };
   }
+
   return {
-    ok: true,
-    updated: trimmed.updated!,
-    replaced: replaceAll ? trimmed.count : 1,
-    trimmedFallback: true,
+    ok: false,
+    error: "search text not found. read_file で現在の内容を確認してください。",
+    hints: similarLineHints(content, search),
+    failureReason: "not_found",
   };
 }

@@ -232,8 +232,18 @@ function sanitizeMessages(raw: unknown): Msg[] {
         content: typeof value.content === "string" ? value.content : null,
         calls,
       };
-      if (typeof value.reasoning === "string" && value.reasoning.length > 0) {
+      if (
+        calls.length > 0 &&
+        typeof value.reasoning === "string" &&
+        value.reasoning.trim().length > 0
+      ) {
         assistantMsg.reasoning = value.reasoning;
+        if (
+          typeof value.reasoningModel === "string" &&
+          value.reasoningModel.trim().length > 0
+        ) {
+          assistantMsg.reasoningModel = value.reasoningModel.trim();
+        }
       }
       out.push(assistantMsg);
     } else if (role === "tool") {

@@ -16,7 +16,11 @@ import {
   type Settings,
 } from "../config/settings.js";
 import { resolveReasoningEffort } from "../config/model-catalog.js";
-import { detectModelFamily } from "./model-adapter.js";
+import {
+  detectModelFamily,
+  getModelProfile,
+  type ModelProfile,
+} from "./model-adapter.js";
 import {
   isEphemeralContextMessage,
   sanitizeTurnUsage,
@@ -468,17 +472,37 @@ function safeParseJson(raw: string): unknown {
   }
 }
 
+/**
+ * Whether the current transport + model profile should replay plain-text
+ * `reasoning` parts (`reasoning_content`) on active tool-loop assistant turns.
+ *
+ * Enabled for every model on the `"openai-compatible"` transport unless its
+ * `ModelProfile` explicitly opts out (`replayToolReasoning: false`). Native
+ * Anthropic / OpenAI / Google transports require cryptographic signatures or
+ * opaque item IDs rather than plain-text `reasoning_content`, so unsigned
+ * reasoning is never forwarded there (safe across mid-thread model switches).
+ */
+export function shouldReplayToolReasoning(
+  settings: TransportSettings,
+  profile: Pick<ModelProfile, "replayToolReasoning"> = getModelProfile(settings),
+): boolean {
+  if (!profile.replayToolReasoning) return false;
+  return resolveNativeTransport(settings) === "openai-compatible";
+}
+
 export function toModelMessages(
   messages: Msg[],
   toolProtocol: "openai" | "text" = "openai",
-  opts: { preserveToolReasoning?: boolean } = {},
+  opts: { preserveToolReasoning?: boolean; currentModel?: string } = {},
 ): ModelMessage[] {
   const isTextMode = toolProtocol === "text";
   const preserveToolReasoning = opts.preserveToolReasoning === true;
-  // DeepSeek only accepts `reasoning_content` replayed inside the active tool
-  // loop; prior turns must omit it to save input tokens (official guidance).
-  // Skip ephemeral tail-injected context messages (`<runtime>`, `<scratchpad>`,
-  // etc.) so they do not mask the real active user turn.
+  const currentModel = opts.currentModel?.trim() || undefined;
+  // Only replay `reasoning_content` inside the active tool loop (after the
+  // latest real user turn); prior turns omit it to save input tokens and avoid
+  // carrying stale reasoning across user turns. Skip ephemeral tail-injected
+  // context messages (`<runtime>`, `<scratchpad>`, etc.) so they do not mask
+  // the real active user turn.
   let lastUserIndex = -1;
   if (preserveToolReasoning) {
     for (let idx = messages.length - 1; idx >= 0; idx--) {
@@ -535,13 +559,21 @@ export function toModelMessages(
             }
         > = [];
         // `@ai-sdk/openai-compatible` converts a `reasoning` part into the
-        // wire-level `reasoning_content`, which DeepSeek requires to be echoed
-        // back on tool-call turns inside the same user turn.
+        // wire-level `reasoning_content`, which reasoning models (DeepSeek,
+        // Beam, etc.) require echoed back on tool-call turns inside the active
+        // user turn. Guard against cross-model replay when `reasoningModel` is
+        // recorded and differs from the active `currentModel`.
+        const reasoningMatchesModel =
+          currentModel === undefined ||
+          m.reasoningModel === undefined ||
+          m.reasoningModel === currentModel;
         if (
           preserveToolReasoning &&
           i > lastUserIndex &&
           m.calls.length > 0 &&
-          m.reasoning
+          m.reasoning &&
+          m.reasoning.trim().length > 0 &&
+          reasoningMatchesModel
         ) {
           parts.push({ type: "reasoning", text: m.reasoning });
         }
@@ -677,13 +709,14 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       : buildNativeProviderOptions(settings, transport);
   const hasProviderOptions =
     providerOptions !== undefined && Object.keys(providerOptions).length > 0;
-  const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
+  const preserveToolReasoning = shouldReplayToolReasoning(settings);
 
   return {
     async streamTurn(req, onDelta, onReasoning) {
       const hasTools = Object.keys(req.tools).length > 0;
       const baseMessages = toModelMessages(req.messages, settings.tool_protocol, {
         preserveToolReasoning,
+        currentModel: settings.model,
       });
       const messages =
         transport === "anthropic"

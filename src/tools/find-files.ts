@@ -117,7 +117,7 @@ export function createFindFilesTool(): HarnessTool<FindFilesInput> {
   return {
     name: "find_files",
     description:
-      "ファイルパスを glob または部分一致で検索する（例: **/*.ts, controller）。node_modules/.git/dist/.harness-backups は除外。",
+      "ファイル名・パス検索の既定ツール（検索は bash より常にこちら）。glob または部分一致で検索（例: **/*.ts, controller）し、node_modules/.git/dist/.harness-backups を除外。",
     inputSchema: FindFilesInputSchema,
     async execute(args, ctx) {
       const baseDir = args.path

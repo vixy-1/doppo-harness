@@ -168,7 +168,7 @@ export function createReadFilesTool(): HarnessTool<ReadFilesInput> {
   return {
     name: "read_files",
     description:
-      "複数ファイル（最大10件）を一括で行番号付き（N | 内容）で読む。1ファイルずつ read_file を繰り返す代わりに使う。1ファイルは既定400行まで、合計文字数も上限あり。超過分は offset/limit 付きの read_file で追加取得する。",
+      "複数ファイル（最大10件）一括読み取りの既定ツール（bash より常にこちら）。行番号付きで最大400行/件まで取得し、超過分は offset/limit 付きの read_file で補完。",
     inputSchema: ReadFilesInputSchema,
     async execute(args, ctx) {
       const maxLines = args.max_lines_per_file ?? DEFAULT_MAX_LINES_PER_FILE;

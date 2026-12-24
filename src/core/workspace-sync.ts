@@ -859,8 +859,12 @@ export class WorkspaceSync {
     if (paths !== undefined && paths.length === 0) return [];
     const changes = this.getChanges({ includeDiff: false });
     if (paths === undefined) return changes;
-    const wanted = new Set(paths);
-    return changes.filter((c) => wanted.has(c.path));
+    const normalizeRel = (p: string): string => {
+      const posix = p.replace(/\\/g, "/");
+      return process.platform === "win32" ? posix.toLowerCase() : posix;
+    };
+    const wanted = new Set(paths.map(normalizeRel));
+    return changes.filter((c) => wanted.has(normalizeRel(c.path)));
   }
 
   /**

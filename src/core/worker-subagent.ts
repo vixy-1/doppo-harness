@@ -8,6 +8,7 @@ import type { LogWriter } from "../observability/jsonl-logger.js";
 import { createApplyPatchTool } from "../tools/apply-patch.js";
 import { createBashTool } from "../tools/bash.js";
 import { createEditFileTool } from "../tools/edit-file.js";
+import { createEditRangeTool } from "../tools/edit-range.js";
 import { createFileOutlineTool } from "../tools/file-outline.js";
 import {
   createFindReferencesTool,
@@ -150,6 +151,7 @@ export function createWorkerRegistry(): ToolRegistry {
   // Writable tools confined to the shadow copy by ctx.rootDir.
   registry.register(createWriteFileTool());
   registry.register(createEditFileTool());
+  registry.register(createEditRangeTool());
   registry.register(createApplyPatchTool());
   registry.register(createBashTool());
   return registry;

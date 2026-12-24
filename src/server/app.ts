@@ -43,6 +43,7 @@ import {
 } from "../core/memory-store.js";
 import { discoverProjectRules } from "../core/project-rules.js";
 import { distillMemoriesWithLlm } from "../core/memory-distiller.js";
+import { JsonlAdaptiveMetricsWriter } from "../observability/adaptive-metrics.js";
 import { detectModelFamily } from "../core/model-adapter.js";
 import { createTelemetryClient } from "../observability/telemetry.js";
 import { sanitizeGoalPatch } from "../core/goal-store.js";
@@ -438,6 +439,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   const contextManager = options.contextManager ?? new ContextManager();
   const memoryStore =
     options.memoryStore ?? new ProjectMemoryStore(path.join(dataDir, "memory"));
+  const adaptiveMetrics = new JsonlAdaptiveMetricsWriter(
+    path.join(dataDir, "adaptive-metrics.jsonl"),
+  );
   const rawMakeLlmClient = options.createLlmClient ?? createAiSdkLlmClient;
   const makeLlmClient = (settings: Settings): LlmClient => {
     const effectiveKey = resolveEffectiveApiKey(settings);
@@ -1855,9 +1859,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   app.post("/api/checkpoints/:id/rollback", (c) => {
     const threadId = activeThreadId();
-    if (state.activeRuns.has(threadId)) {
+    if (state.activeRuns.size > 0) {
       return c.json(
-        { error: "実行中のスレッドではロールバックできません。停止してから実行してください。" },
+        { error: "エージェント実行中はロールバックできません。停止してから実行してください。" },
         409,
       );
     }
@@ -1868,17 +1872,62 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!result.ok) {
       return c.json({ error: result.error }, 404);
     }
+    const affectedPaths = [...result.restored, ...result.deleted];
     const now = new Date().toISOString();
-    for (const relPath of [...result.restored, ...result.deleted]) {
+    for (const relPath of affectedPaths) {
       state.session.recordFileChange({
         path: relPath,
         action: "rolled_back",
         timestamp: now,
       });
     }
+
+    // When shadow-staging + AUTO APPLY is active, files written/created during
+    // the rolled-back turn were already mirrored to Source on run completion.
+    // Immediately apply ONLY the rolled-back paths back to Source via
+    // WorkspaceSync.accept(affectedPaths), which preserves TOCTOU conflict
+    // protection and symlink guards.
+    let sourceSync: {
+      mode:
+        | "synced"
+        | "conflict"
+        | "skipped_not_shadow"
+        | "skipped_approval_mode"
+        | "no_changes"
+        | "error";
+      synced: string[];
+      conflicts: Array<{ path: string; reason: string }>;
+      error?: string;
+    };
+    const sync = state.workspace.getSync();
+    if (!sync) {
+      sourceSync = { mode: "skipped_not_shadow", synced: [], conflicts: [] };
+    } else if (state.settings.apply_mode !== "auto") {
+      sourceSync = { mode: "skipped_approval_mode", synced: [], conflicts: [] };
+    } else if (affectedPaths.length === 0) {
+      sourceSync = { mode: "no_changes", synced: [], conflicts: [] };
+    } else {
+      try {
+        const syncResult = sync.accept(affectedPaths);
+        sourceSync = {
+          mode: syncResult.conflicts.length > 0 ? "conflict" : "synced",
+          synced: syncResult.changed,
+          conflicts: syncResult.conflicts,
+        };
+      } catch (err) {
+        sourceSync = {
+          mode: "error",
+          synced: [],
+          conflicts: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
     state.threads.touchThread(threadId);
     return c.json({
       ...result,
+      sourceSync,
       checkpoints: store.list(rootDir),
     });
   });
@@ -2386,6 +2435,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                   return steerQueue.splice(0, steerQueue.length);
                 },
                 checkpointStore: getCheckpointStore(threadId),
+                adaptiveMetrics,
                 systemSuffix: runSystemSuffix,
                 // Real runs opt into the static model-family prompt directive;
                 // injected (mock) clients keep the byte-identical system prompt.

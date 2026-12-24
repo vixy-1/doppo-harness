@@ -117,7 +117,7 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
   return {
     name: "grep_search",
     description:
-      "正規表現でファイル内容を検索し「ファイル:行: 内容」を返す。node_modules/.git/dist は除外、行は300文字で省略。",
+      "ファイル内容検索の既定ツール（grep/rg 等の bash より常にこちら）。正規表現で「ファイル:行: 内容」を返し、node_modules/.git/dist は除外・行は300文字で省略。",
     inputSchema: GrepSearchInputSchema,
     async execute(args, ctx) {
       if (args.pattern.length > MAX_PATTERN_CHARS) {

@@ -6,6 +6,7 @@ import type { ImageAttachment, TurnUsage } from "../core/types.js";
 import { sanitizeJsonSchemaForGemini } from "../core/model-adapter.js";
 import type { BashApprovalMode } from "./safety/bash-approval.js";
 import type { BackgroundProcessManager } from "./background-process.js";
+import type { ToolExecutionMeta } from "../observability/adaptive-metrics.js";
 
 export interface BashApprovalRequest {
   command: string;
@@ -50,6 +51,8 @@ export interface ToolExecutionResult {
   usage?: TurnUsage;
   /** Optional multimodal images returned by tools (e.g. read_image, Playwright MCP). */
   images?: ImageAttachment[];
+  /** Optional structured diagnostics metadata for local model-adaptive metrics. */
+  meta?: ToolExecutionMeta;
 }
 
 /**

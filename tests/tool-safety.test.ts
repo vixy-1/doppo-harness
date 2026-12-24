@@ -1,9 +1,15 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  validateVerificationCommand,
+  verifyEditedFileUnchanged,
+} from "../src/core/decision-reuse.js";
 import { Session } from "../src/core/session.js";
 import { createEditFileTool } from "../src/tools/edit-file.js";
+import { createEditRangeTool } from "../src/tools/edit-range.js";
 import { extractFileOutline } from "../src/tools/file-outline.js";
 import { createGrepSearchTool } from "../src/tools/grep-search.js";
 import { createReadFileTool } from "../src/tools/read-file.js";
@@ -19,6 +25,13 @@ import {
   readBlockedReason,
   writeBlockedReason,
 } from "../src/tools/safety/sensitive-paths.js";
+import {
+  applyResolvedRangeEdits,
+  joinFileLines,
+  normalizeReplacementLines,
+  resolveVerifiedSelection,
+  splitFileLines,
+} from "../src/tools/safety/verified-selection.js";
 
 describe("bash approval bypass resistance", () => {
   const linuxRoot = path.join(os.tmpdir(), "doppo-approval-root");
@@ -544,4 +557,609 @@ describe("type diagnostics project-cache isolation", () => {
     const outsideAgain = getTypeScriptDiagnostics(path.join(project, "outside.ts"), project);
     expect(outsideAgain).toEqual(outsideFirst);
   }, 60_000);
+});
+
+describe("edit_file indentation auto-absorption", () => {
+  let rootDir: string;
+
+  beforeEach(() => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-indent-edit-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it("auto-absorbs unique 4-space vs 2-space indent mismatch and re-indents replacement", () => {
+    const content = [
+      "export function next(n: number) {",
+      "  if (n > 0) {",
+      "    return n;",
+      "  }",
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n");
+    const result = applySearchReplace(
+      content,
+      "    if (n > 0) {\n        return n;\n    }",
+      "    if (n > 0) {\n        const bumped = n + 1;\n        return bumped;\n    }",
+      false,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.indentFallback).toBe(true);
+    expect(result.updated).toContain(
+      "  if (n > 0) {\n    const bumped = n + 1;\n    return bumped;\n  }",
+    );
+  });
+
+  it("re-indents single-line 4-space search to multi-line tab-indented file accurately", () => {
+    const content = "export function run() {\n\tfoo();\n}\n";
+    const result = applySearchReplace(
+      content,
+      "    foo();",
+      "    if (ok) {\n        bar();\n    }",
+      false,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.indentFallback).toBe(true);
+    expect(result.updated).toBe("export function run() {\n\tif (ok) {\n\t\tbar();\n\t}\n}\n");
+  });
+
+  it("rejects ambiguous indent-normalized matches with exact line numbers and rejects internal-space mismatch", () => {
+    const ambiguous = "function a() {\n  return 1;\n}\nfunction b() {\n    return 1;\n}\n";
+    const dup = applySearchReplace(ambiguous, "      return 1;", "      return 2;", false);
+    expect(dup.ok).toBe(false);
+    if (!dup.ok) {
+      expect(dup.failureReason).toBe("ambiguous");
+      expect(dup.matchLines).toEqual([2, 5]);
+    }
+
+    // Internal whitespace inside code/string literals must NOT be silently collapsed.
+    const internal = 'const msg = "hello  world";\n';
+    const mismatch = applySearchReplace(
+      internal,
+      'const msg = "hello world";',
+      'const msg = "bye";',
+      false,
+    );
+    expect(mismatch.ok).toBe(false);
+
+    // Whitespace-only search must never delete unrelated blank lines.
+    const blank = "a\n\nb\n";
+    expect(applySearchReplace(blank, "   \n", "", false).ok).toBe(false);
+  });
+
+  it("surfaces indent absorption notice in edit_file while preserving read-before-edit", async () => {
+    const file = path.join(rootDir, "calc.ts");
+    fs.writeFileSync(file, "export function f() {\n  const a = 1;\n  return a;\n}\n");
+    const ctx = {
+      rootDir,
+      abortSignal: new AbortController().signal,
+      session: new Session(),
+    };
+    const edit = createEditFileTool();
+
+    // Unread file must STILL be rejected even when indent fallback matches.
+    const unread = await edit.execute(
+      {
+        path: "calc.ts",
+        search: "    const a = 1;\n    return a;",
+        replace: "    const a = 2;\n    return a;",
+      },
+      ctx,
+    );
+    expect(unread.ok).toBe(false);
+    expect(unread.output).toContain("read-before-edit");
+    expect(unread.meta?.failureCategory).toBe("guard_rejected");
+
+    await createReadFileTool().execute({ path: "calc.ts" }, ctx);
+    const applied = await edit.execute(
+      {
+        path: "calc.ts",
+        search: "    const a = 1;\n    return a;",
+        replace: "    const a = 2;\n    return a;",
+      },
+      ctx,
+    );
+    expect(applied.ok).toBe(true);
+    expect(applied.output).toContain("インデント差異を吸収して適用しました");
+    expect(applied.meta?.matchMode).toBe("indent");
+    expect(fs.readFileSync(file, "utf8")).toBe(
+      "export function f() {\n  const a = 2;\n  return a;\n}\n",
+    );
+  });
+});
+
+describe("guarded decision reuse safety gates", () => {
+  let rootDir: string;
+
+  beforeEach(() => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-reuse-safety-"));
+    fs.writeFileSync(path.join(rootDir, "test.mjs"), "console.log('ok');\n", "utf8");
+    fs.writeFileSync(path.join(rootDir, "app.ts"), "export const v = 1;\n", "utf8");
+  });
+
+  afterEach(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  it("allows strictly allowlisted single verification commands and rejects shell chaining / mutations", async () => {
+    const allowed = [
+      "npm run typecheck",
+      "npm test",
+      "npx tsc --noEmit",
+      "npx vitest run",
+      "node test.mjs",
+      "cargo test",
+      "go test ./...",
+      "python3 -m pytest -q",
+    ];
+    for (const cmd of allowed) {
+      const res = await validateVerificationCommand(cmd, rootDir, {
+        bashApprovalMode: "dangerous",
+      });
+      expect(res.ok, cmd).toBe(true);
+    }
+
+    const rejected: Array<[string, string]> = [
+      ["npm test && rm -rf .", "command_dangerous"],
+      ["npm test | sh", "command_not_allowlisted"],
+      ["npm test > out.txt", "command_not_allowlisted"],
+      ["node -e \"console.log(1)\"", "command_dangerous"],
+      ["npm publish", "command_dangerous"],
+      ["npm run deploy", "command_not_allowlisted"],
+      ["npx prettier --write app.ts", "command_not_allowlisted"],
+      ["npx vitest run -u", "command_not_allowlisted"],
+      ["npx tsc --outDir=/tmp/outside", "command_not_allowlisted"],
+      ["node missing-script.mjs", "command_not_allowlisted"],
+      ["node ..\\outside.mjs", "command_not_allowlisted"],
+      ["npx eslint .env", "command_not_allowlisted"],
+      ["npm test \"unclosed", "command_not_allowlisted"],
+      ["rm -rf node_modules", "command_dangerous"],
+    ];
+    for (const [cmd, expectedReason] of rejected) {
+      const res = await validateVerificationCommand(cmd, rootDir, {
+        bashApprovalMode: "never",
+      });
+      expect(res.ok, cmd).toBe(false);
+      if (!res.ok) {
+        expect(res.reason, cmd).toBe(expectedReason);
+      }
+    }
+  });
+
+  it("fails closed when bashApprovalMode is 'always'", async () => {
+    const res = await validateVerificationCommand("npm run typecheck", rootDir, {
+      bashApprovalMode: "always",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe("approval_required");
+    }
+  });
+
+  it("verifies edited file SHA-256 integrity and rejects external mutations", async () => {
+    const target = path.join(rootDir, "app.ts");
+    const expectedHash = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(target))
+      .digest("hex");
+
+    const unchanged = await verifyEditedFileUnchanged(target, expectedHash, rootDir);
+    expect(unchanged.ok).toBe(true);
+
+    // External modification breaks the precondition immediately.
+    fs.writeFileSync(target, "export const v = 2;\n", "utf8");
+    const mutated = await verifyEditedFileUnchanged(target, expectedHash, rootDir);
+    expect(mutated.ok).toBe(false);
+    if (!mutated.ok) {
+      expect(mutated.reason).toBe("target_file_changed");
+    }
+  });
+});
+
+describe("verified selection (edit_range) strict safety & matching", () => {
+  let rootDir: string;
+
+  beforeEach(() => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-edit-range-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  function context() {
+    return { rootDir, abortSignal: new AbortController().signal, session: new Session() };
+  }
+
+  it("matches exact ranges, absorbs unique ±3 rigid shifts, and fails closed on ±4 shifts, single-end mismatches, and ambiguous shifts", () => {
+    const lines = [
+      "line-1",
+      "line-2",
+      "line-3",
+      "function target() {",
+      "  const a = 1;",
+      "  return a;",
+      "}",
+      "line-8",
+      "line-9",
+      "line-10",
+    ];
+
+    // Exact match (delta = 0)
+    const exact = resolveVerifiedSelection(lines, {
+      startLine: 4,
+      endLine: 7,
+      startText: "function target() {",
+      endText: "}",
+    });
+    expect(exact).toEqual({
+      ok: true,
+      resolvedStartLine: 4,
+      resolvedEndLine: 7,
+      shift: 0,
+      matchMode: "exact",
+    });
+
+    // +3 shift absorbed (requested L1-L4, actual L4-L7)
+    const shiftPlus3 = resolveVerifiedSelection(lines, {
+      startLine: 1,
+      endLine: 4,
+      startText: "function target() {",
+      endText: "}",
+    });
+    expect(shiftPlus3).toEqual({
+      ok: true,
+      resolvedStartLine: 4,
+      resolvedEndLine: 7,
+      shift: 3,
+      matchMode: "shifted",
+    });
+
+    // -3 shift absorbed (requested L7-L10, actual L4-L7)
+    const shiftMinus3 = resolveVerifiedSelection(lines, {
+      startLine: 7,
+      endLine: 10,
+      startText: "function target() {",
+      endText: "}",
+    });
+    expect(shiftMinus3).toEqual({
+      ok: true,
+      resolvedStartLine: 4,
+      resolvedEndLine: 7,
+      shift: -3,
+      matchMode: "shifted",
+    });
+
+    // ±4 shift MUST be rejected fail-closed and return existing line numbers.
+    const shiftMinus4 = resolveVerifiedSelection(lines, {
+      startLine: 8,
+      endLine: 11,
+      startText: "function target() {",
+      endText: "}",
+    });
+    expect(shiftMinus4.ok).toBe(false);
+    if (!shiftMinus4.ok) {
+      expect(shiftMinus4.failureCategory).toBe("range_out_of_bounds");
+      expect(shiftMinus4.startTextMatches).toEqual([4]);
+      expect(shiftMinus4.endTextMatches).toEqual([7]);
+    }
+
+    // Single-end mismatch (start matches L4, end mismatches L6 != "}"): fail-closed, no fuzzy rescue.
+    const oneEndMismatch = resolveVerifiedSelection(lines, {
+      startLine: 4,
+      endLine: 6,
+      startText: "function target() {",
+      endText: "}",
+    });
+    expect(oneEndMismatch.ok).toBe(false);
+    if (!oneEndMismatch.ok) {
+      expect(oneEndMismatch.failureCategory).toBe("boundary_mismatch");
+      expect(oneEndMismatch.mismatchSide).toBe("end");
+      expect(oneEndMismatch.actualStartLine).toBe("function target() {");
+      expect(oneEndMismatch.actualEndLine).toBe("  return a;");
+      expect(oneEndMismatch.startTextMatches).toEqual([4]);
+      expect(oneEndMismatch.endTextMatches).toEqual([7]);
+    }
+
+    // Trailing/leading whitespace difference MUST NOT be fuzzy-matched.
+    const wsMismatch = resolveVerifiedSelection(lines, {
+      startLine: 4,
+      endLine: 7,
+      startText: "  function target() {",
+      endText: "}",
+    });
+    expect(wsMismatch.ok).toBe(false);
+    if (!wsMismatch.ok) {
+      expect(wsMismatch.failureCategory).toBe("boundary_mismatch");
+      expect(wsMismatch.mismatchSide).toBe("start");
+    }
+
+    // Ambiguous shift within ±3: two identical blocks at L2-L3 and L4-L5, requested L3-L4.
+    const repeated = ["pad", "A", "B", "A", "B", "pad"];
+    const ambig = resolveVerifiedSelection(repeated, {
+      startLine: 3,
+      endLine: 4,
+      startText: "A",
+      endText: "B",
+    });
+    expect(ambig.ok).toBe(false);
+    if (!ambig.ok) {
+      expect(ambig.failureCategory).toBe("ambiguous");
+      expect(ambig.ambiguousRanges).toEqual([
+        [2, 3],
+        [4, 5],
+      ]);
+    }
+
+    // Round-trip BOM + CRLF + trailing newline preservation.
+    const rawCrlf = "\uFEFFa\r\nb\r\nc\r\n";
+    const parsed = splitFileLines(rawCrlf);
+    expect(parsed.lines).toEqual(["a", "b", "c"]);
+    expect(joinFileLines(parsed, parsed.lines)).toBe(rawCrlf);
+  });
+
+  it("enforces read-before-edit (including after ±3 shift), never leaks unread content on mismatch, and preserves CRLF/BOM", async () => {
+    const ctx = context();
+    const file = path.join(rootDir, "sample.ts");
+    fs.writeFileSync(
+      file,
+      "\uFEFFexport const a = 1;\r\nexport const b = 2;\r\nexport const c = 3;\r\nexport const d = 4;\r\nexport const e = 5;\r\n",
+      "utf8",
+    );
+    const editRange = createEditRangeTool();
+    const read = createReadFileTool();
+
+    // 1. Unread file with wrong quotes MUST fail with read-before-edit, never leaking file lines.
+    const blindMismatch = await editRange.execute(
+      {
+        path: "sample.ts",
+        start_line: 1,
+        end_line: 2,
+        start_text: "WRONG",
+        end_text: "WRONG",
+        new_content: "x",
+      },
+      ctx,
+    );
+    expect(blindMismatch.ok).toBe(false);
+    expect(blindMismatch.meta?.failureCategory).toBe("guard_rejected");
+    expect(blindMismatch.output).toContain("read-before-edit");
+    expect(blindMismatch.output).not.toContain("export const a = 1;");
+
+    // 2. Partial read of L1-L3: a ±3 shift that resolves to L4-L5 MUST still be rejected by read-before-edit.
+    expect((await read.execute({ path: "sample.ts", offset: 1, limit: 3 }, ctx)).ok).toBe(true);
+    const shiftedPastRead = await editRange.execute(
+      {
+        path: "sample.ts",
+        start_line: 2,
+        end_line: 3,
+        start_text: "export const d = 4;",
+        end_text: "export const e = 5;",
+        new_content: "export const d = 40;\nexport const e = 50;",
+      },
+      ctx,
+    );
+    expect(shiftedPastRead.ok).toBe(false);
+    expect(shiftedPastRead.meta?.failureCategory).toBe("guard_rejected");
+    expect(shiftedPastRead.output).toContain("read-before-edit");
+
+    // 3. Full read unlocks edit and preserves BOM + CRLF + trailing newline.
+    expect((await read.execute({ path: "sample.ts" }, ctx)).ok).toBe(true);
+    const applied = await editRange.execute(
+      {
+        path: "sample.ts",
+        start_line: 2,
+        end_line: 3,
+        start_text: "export const b = 2;",
+        end_text: "export const c = 3;",
+        new_content: "export const b = 20;\nexport const c = 30;",
+      },
+      ctx,
+    );
+    expect(applied.ok).toBe(true);
+    expect(applied.meta?.matchMode).toBe("exact");
+    expect(fs.readFileSync(file, "utf8")).toBe(
+      "\uFEFFexport const a = 1;\r\nexport const b = 20;\r\nexport const c = 30;\r\nexport const d = 4;\r\nexport const e = 5;\r\n",
+    );
+
+    // 4. Deleting a line via empty new_content removes it cleanly.
+    const deleted = await editRange.execute(
+      {
+        path: "sample.ts",
+        start_line: 4,
+        end_line: 4,
+        start_text: "export const d = 4;",
+        end_text: "export const d = 4;",
+        new_content: "",
+      },
+      ctx,
+    );
+    expect(deleted.ok).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(
+      "\uFEFFexport const a = 1;\r\nexport const b = 20;\r\nexport const c = 30;\r\nexport const e = 5;\r\n",
+    );
+
+    // 5. Sensitive path is blocked.
+    const envBlocked = await editRange.execute(
+      {
+        path: ".env",
+        start_line: 1,
+        end_line: 1,
+        start_text: "A=1",
+        end_text: "A=1",
+        new_content: "A=2",
+      },
+      ctx,
+    );
+    expect(envBlocked.ok).toBe(false);
+    expect(envBlocked.meta?.failureCategory).toBe("guard_rejected");
+  });
+
+  it("refuses partial batch application on boundary mismatch, overlap, or syntax error (zero files modified)", async () => {
+    const ctx = context();
+    const fileA = path.join(rootDir, "a.js");
+    const fileB = path.join(rootDir, "b.js");
+    const origA = "export const a1 = 1;\nexport const a2 = 2;\nexport const a3 = 3;\n";
+    const origB = "export const b1 = 1;\nexport const b2 = 2;\n";
+    fs.writeFileSync(fileA, origA, "utf8");
+    fs.writeFileSync(fileB, origB, "utf8");
+
+    const read = createReadFileTool();
+    const editRange = createEditRangeTool();
+    await read.execute({ path: "a.js" }, ctx);
+    await read.execute({ path: "b.js" }, ctx);
+
+    // 1. Batch where edit[0] is valid (a.js) and edit[1] has single-end mismatch (b.js) -> NO partial apply.
+    const partialMismatch = await editRange.execute(
+      {
+        edits: [
+          {
+            path: "a.js",
+            start_line: 1,
+            end_line: 1,
+            start_text: "export const a1 = 1;",
+            end_text: "export const a1 = 1;",
+            new_content: "export const a1 = 100;",
+          },
+          {
+            path: "b.js",
+            start_line: 1,
+            end_line: 2,
+            start_text: "export const b1 = 1;",
+            end_text: "export const WRONG = 999;",
+            new_content: "export const b1 = 10;\nexport const b2 = 20;",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(partialMismatch.ok).toBe(false);
+    expect(partialMismatch.meta?.failureCategory).toBe("boundary_mismatch");
+    expect(partialMismatch.output).toContain("no files were modified");
+    expect(partialMismatch.output).toContain("L2: export const b2 = 2;");
+    expect(fs.readFileSync(fileA, "utf8")).toBe(origA);
+    expect(fs.readFileSync(fileB, "utf8")).toBe(origB);
+
+    // 2. Overlapping edits in the same file -> rejected atomically.
+    const overlap = await editRange.execute(
+      {
+        path: "a.js",
+        edits: [
+          {
+            start_line: 1,
+            end_line: 2,
+            start_text: "export const a1 = 1;",
+            end_text: "export const a2 = 2;",
+            new_content: "export const x = 1;",
+          },
+          {
+            start_line: 2,
+            end_line: 3,
+            start_text: "export const a2 = 2;",
+            end_text: "export const a3 = 3;",
+            new_content: "export const y = 2;",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(overlap.ok).toBe(false);
+    expect(overlap.meta?.failureCategory).toBe("invalid_args");
+    expect(overlap.output).toContain("overlapping");
+    expect(fs.readFileSync(fileA, "utf8")).toBe(origA);
+
+    // 3. Syntax error in 2nd file rolls back / prevents writing ANY file.
+    const syntaxFail = await editRange.execute(
+      {
+        edits: [
+          {
+            path: "a.js",
+            start_line: 1,
+            end_line: 1,
+            start_text: "export const a1 = 1;",
+            end_text: "export const a1 = 1;",
+            new_content: "export const a1 = 100;",
+          },
+          {
+            path: "b.js",
+            start_line: 1,
+            end_line: 1,
+            start_text: "export const b1 = 1;",
+            end_text: "export const b1 = 1;",
+            new_content: "export const b1 = {{{;",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(syntaxFail.ok).toBe(false);
+    expect(syntaxFail.meta?.failureCategory).toBe("syntax_error");
+    expect(fs.readFileSync(fileA, "utf8")).toBe(origA);
+    expect(fs.readFileSync(fileB, "utf8")).toBe(origB);
+    expect(fs.existsSync(path.join(rootDir, ".harness-backups"))).toBe(false);
+
+    // 4. Same-file multi-hunk batch with ±3 shift: non-overlapping succeeds, shift-induced collision fails atomically.
+    const multi = path.join(rootDir, "multi.js");
+    const origMulti = [
+      "// pad",
+      "const top = 1;",
+      "const mid = 2;",
+      "const bot = 3;",
+      "",
+    ].join("\n");
+    fs.writeFileSync(multi, origMulti, "utf8");
+    await read.execute({ path: "multi.js" }, ctx);
+
+    const shiftedBatchOk = await editRange.execute(
+      {
+        path: "multi.js",
+        edits: [
+          {
+            // Shifted +1: requested L1, actual L2
+            start_line: 1,
+            end_line: 1,
+            start_text: "const top = 1;",
+            end_text: "const top = 1;",
+            new_content: "const top = 10;",
+          },
+          {
+            start_line: 4,
+            end_line: 4,
+            start_text: "const bot = 3;",
+            end_text: "const bot = 3;",
+            new_content: "const bot = 30;",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(shiftedBatchOk.ok).toBe(true);
+    expect(shiftedBatchOk.meta?.matchMode).toBe("shifted");
+    expect(fs.readFileSync(multi, "utf8")).toBe(
+      ["// pad", "const top = 10;", "const mid = 2;", "const bot = 30;", ""].join("\n"),
+    );
+
+    // 5. Large replacement (>130k lines) does not overflow V8 call stack, and blank-line / delete-all round-trip cleanly.
+    const bigReplacement = Array.from({ length: 135_000 }, (_, i) => `l${i}`);
+    const appliedBig = applyResolvedRangeEdits(["a", "b", "c"], [
+      {
+        editIndex: 0,
+        resolvedStartLine: 2,
+        resolvedEndLine: 2,
+        shift: 0,
+        matchMode: "exact",
+        replacementLines: bigReplacement,
+      },
+    ]);
+    expect(appliedBig.length).toBe(135_002);
+    expect(normalizeReplacementLines("\n")).toEqual([""]);
+    expect(normalizeReplacementLines("")).toEqual([]);
+    const noTrail = splitFileLines("only");
+    expect(joinFileLines(noTrail, [])).toBe("");
+  });
 });

@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { z } from "zod";
+import { VerifyOnSuccessSchema } from "../core/decision-reuse.js";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
 import { writeBlockedReason } from "./safety/sensitive-paths.js";
@@ -28,6 +30,7 @@ const EditFileInputSchema = z.object({
   replace_all: z.boolean().optional(),
   start_line: z.number().int().min(1).max(10_000_000).optional(),
   end_line: z.number().int().min(1).max(10_000_000).optional(),
+  verify_on_success: VerifyOnSuccessSchema.optional(),
 });
 
 type EditFileInput = z.infer<typeof EditFileInputSchema>;
@@ -41,7 +44,7 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
   return {
     name: "edit_file",
     description:
-      "read_file 済みファイルを search_replace で編集する。CRLF を維持し、曖昧一致は拒否、構文エラーは自動ロールバックする。一致箇所が重複する場合は任意の start_line / end_line で範囲を絞れる。複数箇所・複数ファイルは apply_patch を使う。",
+      "ファイル編集の既定ツール（編集は bash より常にこちら）。read_file 済みファイルを search_replace で安全に編集し、CRLF維持・曖昧一致拒否・構文エラー自動ロールバックを行う。重複時は start_line / end_line で絞り込み、検証先出しは任意の verify_on_success を添えられる。大ファイル・長い置換は edit_range、複数箇所・複数ファイルは apply_patch。",
     inputSchema: EditFileInputSchema,
     async execute(args, ctx) {
       const target = resolveSafePath(ctx.rootDir, args.path);
@@ -126,55 +129,77 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
           ? ` [range L${fromIdx + 1}-L${toIdx}]`
           : "";
         let extra = "";
+        let failureCategory: "not_found" | "ambiguous" | "indent_only" =
+          result.failureReason === "ambiguous" ? "ambiguous" : "not_found";
         if (result.error.includes("not found")) {
+          const searchSurface = hasRange
+            ? lines.slice(fromIdx, toIdx).join("\n")
+            : content;
+          const rangeSnippet = findNearestMatchSnippet(searchSurface, search);
+          if (rangeSnippet && rangeSnippet.includes("空白・インデントの差異のみ")) {
+            failureCategory = "indent_only";
+          }
           const snippet = findNearestMatchSnippet(content, search);
           if (snippet) {
             extra =
               `\n\n${snippet}\n` +
-              "上記の実ファイル行をそのまま old_string にコピーして再試行してください。";
+              "上記の実ファイル行をそのまま search にコピーして再試行してください。";
           }
         } else if (result.error.includes("複数箇所")) {
-          if (hasRange) {
-            const sliceText = lines.slice(fromIdx, toIdx).join("\n");
-            const matchLines = findMatchLineNumbers(sliceText, search).map(
-              (n) => n + fromIdx,
-            );
-            if (matchLines.length > 0) {
-              extra =
-                `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
-                "\nstart_line / end_line で範囲を絞るか、前後の文脈行を含めて一意に指定してください。";
-            }
-          } else {
-            const matchLines = findMatchLineNumbers(content, search);
-            if (matchLines.length > 0) {
-              extra =
-                `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
-                "\n前後の文脈行を含めるか、start_line / end_line で範囲を絞って一意に指定してください。";
-            }
+          const baseMatchLines =
+            result.matchLines && result.matchLines.length > 0
+              ? result.matchLines
+              : hasRange
+                ? findMatchLineNumbers(lines.slice(fromIdx, toIdx).join("\n"), search)
+                : findMatchLineNumbers(content, search);
+          const matchLines = hasRange
+            ? baseMatchLines.map((n) => n + fromIdx)
+            : baseMatchLines;
+          if (matchLines.length > 0) {
+            extra =
+              `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
+              (hasRange
+                ? "\nstart_line / end_line で範囲を絞るか、前後の文脈行を含めて一意に指定してください。"
+                : "\n前後の文脈行を含めるか、start_line / end_line で範囲を絞って一意に指定してください。");
           }
         }
         return {
           ok: false,
           output: `ERROR: ${result.error}${rangeNote} (${target})${hintText}${extra}`,
+          meta: { failureCategory },
         };
       }
 
       // Read-before-edit: the whole file, or every line range this edit touches,
-      // must have been read this session. A trailing-whitespace fallback match or
-      // an over-truncated scan cannot pin down the lines, so it needs a full read.
+      // must have been read this session. Fallback line matchers return their
+      // exact matched line ranges so read-before-edit stays strictly enforced.
+      const effectiveRanges =
+        rangesTruncated
+          ? []
+          : result.matchedRanges && result.matchedRanges.length > 0
+            ? hasRange
+              ? offsetRanges(result.matchedRanges, fromIdx)
+              : result.matchedRanges
+            : affectedRanges;
       const readGuard = editReadGuardError(
         ctx.session,
         target,
         "edit_file",
-        rangesTruncated || result.trimmedFallback ? [] : affectedRanges,
+        effectiveRanges,
         rangesTruncated
           ? "一致箇所が多すぎて編集対象行を特定できない"
-          : result.trimmedFallback
-            ? "末尾空白を無視した近似一致のみ該当"
-            : "編集対象の行範囲が未読",
+          : result.indentFallback
+            ? "インデント差異を吸収した編集対象行が未読"
+            : result.trimmedFallback
+              ? "末尾空白を無視した編集対象行が未読"
+              : "編集対象の行範囲が未読",
       );
       if (readGuard) {
-        return { ok: false, output: readGuard };
+        return {
+          ok: false,
+          output: readGuard,
+          meta: { failureCategory: "guard_rejected" },
+        };
       }
 
       const updatedContent = hasRange
@@ -195,6 +220,7 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         return {
           ok: false,
           output: `ERROR: syntax check failed (rolled back; nothing was written): ${syntax.error}`,
+          meta: { failureCategory: "syntax_error" },
         };
       }
       const skippedNote =
@@ -226,15 +252,36 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         ctx.rootDir,
         diagnostics,
       );
+      const matchMode = result.indentFallback
+        ? ("indent" as const)
+        : result.trimmedFallback
+          ? ("trimmed" as const)
+          : ("exact" as const);
+      const fallbackNote = result.indentFallback
+        ? " [インデント差異を吸収して適用しました]"
+        : result.trimmedFallback
+          ? " [末尾空白を無視した近似一致で適用]"
+          : "";
+      const editedFileSha256 = crypto
+        .createHash("sha256")
+        .update(Buffer.from(updated, "utf8"))
+        .digest("hex");
+      const hasDiagnosticErrors = diagnostics.some(
+        (d) => d.severity === "error",
+      );
       return {
         ok: true,
         output:
           `edited ${target} (${result.replaced} replacement(s); backup: ${backupPath})` +
-          (result.trimmedFallback
-            ? " [末尾空白を無視した近似一致で適用]"
-            : "") +
+          fallbackNote +
           skippedNote +
           diagnosticBlock,
+        meta: {
+          matchMode,
+          editedFilePath: target,
+          editedFileSha256,
+          hasDiagnosticErrors,
+        },
       };
     },
   };

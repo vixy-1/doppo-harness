@@ -5,6 +5,7 @@ import { createReadFilesTool } from "./read-files.js";
 import { createRepoOverviewTool } from "./repo-overview.js";
 import { createWriteFileTool } from "./write-file.js";
 import { createEditFileTool } from "./edit-file.js";
+import { createEditRangeTool } from "./edit-range.js";
 import { createApplyPatchTool } from "./apply-patch.js";
 import { createListDirTool } from "./list-dir.js";
 import { createFindFilesTool } from "./find-files.js";
@@ -36,6 +37,7 @@ import {
 import type { SkillEntry } from "../core/skill-index.js";
 
 export { ToolRegistry } from "./registry.js";
+export { createEditRangeTool } from "./edit-range.js";
 export { createFileOutlineTool } from "./file-outline.js";
 export {
   createFindReferencesTool,
@@ -76,24 +78,27 @@ export function createDefaultRegistry(
   options: DefaultRegistryOptions = {},
 ): ToolRegistry {
   const registry = new ToolRegistry();
-  registry.register(createBashTool());
-  registry.register(createStartBackgroundProcessTool());
-  registry.register(createReadProcessOutputTool());
-  registry.register(createStopBackgroundProcessTool());
+  // Narrow read / search / TS-symbol / edit tools come BEFORE `bash` so models
+  // default to dedicated, guarded tools instead of escaping to shell commands.
   registry.register(createRepoOverviewTool());
-  registry.register(createReadFilesTool());
   registry.register(createReadFileTool());
-  registry.register(createReadImageTool());
-  registry.register(createReadUrlTool());
-  registry.register(createWriteFileTool());
-  registry.register(createEditFileTool());
-  registry.register(createApplyPatchTool());
+  registry.register(createReadFilesTool());
   registry.register(createListDirTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createEditFileTool());
+  registry.register(createEditRangeTool());
+  registry.register(createApplyPatchTool());
+  registry.register(createWriteFileTool());
+  registry.register(createReadImageTool());
+  registry.register(createReadUrlTool());
+  registry.register(createBashTool());
+  registry.register(createStartBackgroundProcessTool());
+  registry.register(createReadProcessOutputTool());
+  registry.register(createStopBackgroundProcessTool());
   registry.register(createScratchpadTool());
   registry.register(createReadMemoryTool());
   registry.register(createSearchMemoryTool());
@@ -135,16 +140,16 @@ export function createReadOnlyRegistry(): ToolRegistry {
  */
 export function createAuditorRegistry(): ToolRegistry {
   const registry = new ToolRegistry();
-  registry.register(createBashTool());
   registry.register(createRepoOverviewTool());
-  registry.register(createReadFilesTool());
   registry.register(createReadFileTool());
+  registry.register(createReadFilesTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
   registry.register(createListDirTool());
+  registry.register(createBashTool());
   return registry;
 }
 

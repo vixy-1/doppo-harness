@@ -59,6 +59,72 @@ const INTENT_PATTERN =
 const REPORTING_OR_CLOSING_ENDING =
   /(?:報告|回答|共有|説明|判断|完了|終了|記載|提示|通知|お伝え)します[。．!！)）」』]*$|(?:しません|行いません|必要(?:は|が)ありません|問題ありません)[。．!！)）」』]*$|\blet me know\b/i;
 
+/**
+ * Conditional clauses that explicitly wait for the user's next input before
+ * starting work (e.g. "ご依頼をいただければ、まず対象箇所を把握するところから始めます。").
+ * Deliberately excludes autonomous mid-task conditions like "問題なければ修正します。".
+ */
+const CONDITIONAL_AWAITING_USER_PATTERN =
+  /(?:(?:ご?依頼|ご?指示|ご?連絡|ご?要望|ご?希望|ご?確認|ご?相談|詳細|内容|対象|情報|ファイル|条件|エラー|ログ)?を?(?:いただければ|いただけたら|頂ければ|頂けたら|お申し付けいただければ|お申し付けいただけたら|教えてくれれば|教えてくれたら|指定していただければ|指定していただけたら|共有していただければ|共有していただけたら|送っていただければ|送っていただけたら)|(?:ご?要望|ご?希望|ご?依頼|ご?指示|ご?質問|ご?不明点|何か|他に)があれば|よろしければ|(?:変更|修正|実行|削除|更新|適用)して(?:も)?よければ)|(?:^|,\s*)(?:if|once|when|whenever)\s+you\s+(?:want|would|share|provide|tell|give|let|have|need|are|'re|'d)\b/i;
+
+const FILLER_ONLY_PATTERN = /^(?:うーん|ふむ|hmm|uh)[。.!?]*$/iu;
+
+/**
+ * Pure greeting / acknowledgement / small-talk / capability-check user inputs
+ * that require no workspace investigation or tool call on their own.
+ */
+const GREETING_OR_SMALL_TALK_PATTERN =
+  /^(?:こんにちは|こんばんは|おはよう(?:ございます)?|はじめまして|お疲れ(?:さま|様)(?:です|でした)?|ありがとう(?:ございます|ございました)?|どうも(?:ありがとう(?:ございます)?)?|よろしく(?:お願いします|お願いいたします)?|おやすみ(?:なさい)?|さようなら|またね|了解(?:しました|です)?|承知(?:しました|いたしました)?|わかりました|分かりました|はい|いいえ|うん|なるほど|元気ですか|調子はどうですか|あなたは誰ですか|何ができますか|何ができる|自己紹介して(?:ください)?|hello|hi|hey|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|ok|okay|bye|goodbye|got\s+it|nice\s+to\s+meet\s+you|how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do)[\s、。!！?？.?,〜~]*$/i;
+
+const SYNTHETIC_USER_PREFIXES = [
+  "TOOL RESULT",
+  "[COMPACTED CONVERSATION SUMMARY]",
+  "[Auto-Continue",
+  "[Auditor Feedback",
+] as const;
+
+export function isBlankOrFillerReply(text: string): boolean {
+  const trimmed = text.trim();
+  return !trimmed || FILLER_ONLY_PATTERN.test(trimmed);
+}
+
+export function isGreetingOrSmallTalkUserMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return GREETING_OR_SMALL_TALK_PATTERN.test(trimmed);
+}
+
+/**
+ * Returns the most recent genuine user message, skipping harness-injected
+ * prompts (tool results, empty-turn nudges, compaction summaries/resumes,
+ * auto-continue, and auditor feedback).
+ */
+export function lastRealUserText(messages: readonly Msg[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== "user") continue;
+    const content = m.content;
+    if (
+      content === EMPTY_TURN_NUDGE ||
+      content === COMPACTION_RESUME_PROMPT ||
+      SYNTHETIC_USER_PREFIXES.some((prefix) => content.startsWith(prefix))
+    ) {
+      continue;
+    }
+    return content;
+  }
+  return null;
+}
+
+/**
+ * Explicit mid-task pending-work statements (e.g. "この修正には追加のテストが必要です。",
+ * "作業が残っています。", "確認中です。") that indicate work is still open even after
+ * prior tool calls. Avoids catching factual requirements ("このAPIには認証が必要です。")
+ * or negated statements ("No jobs are in progress").
+ */
+const PENDING_WORK_STATEMENT =
+  /(?:追加|さらに|まだ|引き続き|今後)[^\n。]*(?:が必要(?:です|になります)?|残っています)[。．!！]?$|(?:作業|タスク|修正|実装|検証|確認|テスト)(?:が残っています|は未完了です|確認中です|調査中です|作業中です|実装中です|修正中です|検証中です|実行中です)[。．!！]?$|^(?:確認中|調査中|作業中|実装中|修正中|検証中|実行中)です[。．!！]?$|\b(?:still need(?:s)? to|needs? (?:more|additional) (?:tests?|work|changes?|investigation))\b[.!]?$/i;
+
 const ENGLISH_COMPLETE_STATEMENT =
   /^(?:the )?(?:dry run|run|review|inspection|check|verification|test|build|work|task|setup|analysis)(?: is)? complete\.?$/i;
 
@@ -107,6 +173,7 @@ function looksLikeIntent(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (REPORTING_OR_CLOSING_ENDING.test(trimmed)) return false;
+  if (CONDITIONAL_AWAITING_USER_PATTERN.test(trimmed)) return false;
   if (trimmed.length < 40 && /(…|\.\.\.)\s*$/.test(trimmed)) return true;
   return INTENT_PATTERN.test(trimmed);
 }
@@ -115,9 +182,8 @@ function looksLikeIntent(text: string): boolean {
 export function isUnfinishedTurn(text: string): boolean {
   const trimmed = text.trim();
   return (
-    !trimmed ||
-    looksLikeIntent(trailingSentence(trimmed)) ||
-    /^(?:うーん|ふむ|hmm|uh)[。.!?]*$/iu.test(trimmed)
+    isBlankOrFillerReply(trimmed) ||
+    looksLikeIntent(trailingSentence(trimmed))
   );
 }
 
@@ -137,14 +203,20 @@ export function hasPriorToolWork(messages: readonly Msg[]): boolean {
 
 /** Self-contained chat replies that are legitimately complete on their own. */
 const CHAT_COMPLETE_PATTERN =
-  /^(?:こんにちは|こんばんは|おはよう|はじめまして|ありがとう|ありがとうございます|よろしく|了解(?:しました|です)?|承知(?:しました|いたしました)?|ok|okay|thanks|thank you|hi|hello|hey)(?:$|[\s、。!！.?,])/i;
+  /^(?:こんにちは|こんばんは|おはよう(?:ございます)?|はじめまして|お疲れ(?:さま|様)(?:です|でした)?|ありがとう|ありがとうございます|よろしく|了解(?:しました|です)?|承知(?:しました|いたしました)?|ok|okay|thanks|thank you|hi|hello|hey)(?:$|[\s、。!！.?,〜~])/i;
 
 /**
- * A turn that neither called a tool nor produced a final answer. To avoid
- * harassing plain chat, this only fires when there is evidence the task is
- * unfinished: an empty reply, a reply that acts mid-task with prior tool use,
- * a reply that reads like an intent to act next ("確認します"), or a dangling
- * fragment with no sentence terminator ("うーん").
+ * A turn that neither called a tool nor produced a usable final answer.
+ *
+ * Strict invariant:
+ * - Always retries empty replies, filler stubs ("うーん"), and explicit
+ *   forward-looking intent narration ("次に確認します。", "Let me check...").
+ * - After a successful tool execution (`hasPriorWork === true`), a concise
+ *   factual final answer (e.g. "v2.4.1", "lib/billing.mjs", "削除済み") is
+ *   accepted as complete unless it explicitly states unresolved pending work
+ *   ("追加のテストが必要です。").
+ * - When no tool has executed yet (`hasPriorWork === false`), thin unpunctuated
+ *   fragments without chat/conclusion cues remain eligible for a recovery nudge.
  */
 export function isEmptyTurn(
   text: string,
@@ -152,14 +224,16 @@ export function isEmptyTurn(
   hasPriorWork = false,
 ): boolean {
   if (toolCallCount > 0) return false;
-  if (isConclusiveAnswer(text)) return false;
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (looksLikeIntent(trailingSentence(trimmed))) return true;
+  if (isUnfinishedTurn(trimmed)) return true;
+  if (isConclusiveAnswer(trimmed)) return false;
   if (CHAT_COMPLETE_PATTERN.test(trimmed)) return false;
-  if (hasPriorWork) return true;
-  // A complete short statement (ends with punctuation, quote, paren, or code fence)
-  // is a real answer; a bare fragment ("うーん", "ふむ") is not.
+  if (hasPriorWork) {
+    return PENDING_WORK_STATEMENT.test(trailingSentence(trimmed));
+  }
+  // No tool ran yet: a punctuated short statement (or closing quote/paren/fence)
+  // is a real answer; a bare fragment ("うーん", "ふむ", "確認") is not.
   return !/(?:[。！？.!?」』）)]|```)\s*$/.test(trimmed);
 }
 

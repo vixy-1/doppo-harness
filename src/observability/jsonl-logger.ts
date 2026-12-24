@@ -90,6 +90,18 @@ export type LogEntry = { subagentId?: string } & (
       status: "ok" | "empty" | "aborted" | "error";
     }
   | {
+      type: "decision_reuse";
+      timestamp: string;
+      turn: number;
+      sourceTool: "edit_file" | "edit_range";
+      targetTool: "bash";
+      reused: boolean;
+      command?: string;
+      reason?: string;
+      ok?: boolean;
+      durationMs?: number;
+    }
+  | {
       type: "session_end";
       timestamp: string;
       reason:

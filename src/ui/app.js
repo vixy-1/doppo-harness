@@ -2060,7 +2060,35 @@
       if (body.checkpoints) renderCheckpoints(body);
       else await loadCheckpoints();
       await loadWorkspaceChanges();
-      showToast("チェックポイントへロールバックしました");
+      const syncInfo = body.sourceSync;
+      if (syncInfo && syncInfo.mode === "error") {
+        reportError(
+          new Error(syncInfo.error || "Source 側への同期に失敗しました"),
+          "ロールバックの Source 同期",
+        );
+      } else if (syncInfo && Array.isArray(syncInfo.conflicts) && syncInfo.conflicts.length > 0) {
+        const syncedCount = Array.isArray(syncInfo.synced) ? syncInfo.synced.length : 0;
+        const sentinel = syncInfo.conflicts.find((c) => c && c.path === ".");
+        if (sentinel) {
+          showToast(
+            `チェックポイントへロールバックしました（Source 同期スキップ: ${sentinel.reason || "ディレクトリ不在"}）`,
+          );
+        } else {
+          showToast(
+            `ロールバック完了（Source 反映 ${syncedCount} 件 / 外部変更の競合 ${syncInfo.conflicts.length} 件は PENDING CHANGES に保留）`,
+          );
+        }
+      } else if (syncInfo && syncInfo.mode === "synced" && Array.isArray(syncInfo.synced) && syncInfo.synced.length > 0) {
+        showToast(
+          `チェックポイントへロールバックしました（Source 側 ${syncInfo.synced.length} 件にも反映）`,
+        );
+      } else if (syncInfo && syncInfo.mode === "skipped_approval_mode") {
+        showToast(
+          "チェックポイントへロールバックしました（承認モードのため Source への反映は PENDING CHANGES から実行してください）",
+        );
+      } else {
+        showToast("チェックポイントへロールバックしました");
+      }
     } catch (err) {
       reportError(err, "ロールバック");
     }

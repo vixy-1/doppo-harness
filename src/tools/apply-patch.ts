@@ -42,6 +42,8 @@ interface FileState {
   replacements: number;
   /** True when any hunk only matched by ignoring trailing whitespace. */
   trimmedFallback: boolean;
+  /** True when any hunk only matched by absorbing indentation differences. */
+  indentFallback: boolean;
 }
 
 interface PreparedWrite {
@@ -62,7 +64,7 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
   return {
     name: "apply_patch",
     description:
-      "複数ファイル・複数箇所を1回で編集する（edits: [{path, search, replace, replace_all?}]）。各ファイルは read_file 済みが前提。CRLF を維持し、構文エラー時は全ファイルを一括ロールバックする。単一箇所の編集は edit_file を使う。",
+      "複数ファイル・複数箇所編集の既定ツール（編集は bash より常にこちら）。edits 配列で一括適用し、read_file 済み前提・CRLF維持・構文エラー一括ロールバックを行う。単一箇所は edit_file。",
     inputSchema: ApplyPatchInputSchema,
     async execute(args, ctx) {
       const states = new Map<string, FileState>();
@@ -100,6 +102,7 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
             contentLf: hasCRLF ? original.replace(/\r\n/g, "\n") : original,
             replacements: 0,
             trimmedFallback: false,
+            indentFallback: false,
           };
           states.set(key, state);
         }
@@ -119,15 +122,23 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
               ? `\n近い行:\n${result.hints.join("\n")}`
               : "";
           let extra = "";
+          let failureCategory: "not_found" | "ambiguous" | "indent_only" =
+            result.failureReason === "ambiguous" ? "ambiguous" : "not_found";
           if (result.error.includes("not found")) {
             const snippet = findNearestMatchSnippet(state.contentLf, search);
             if (snippet) {
+              if (snippet.includes("空白・インデントの差異のみ")) {
+                failureCategory = "indent_only";
+              }
               extra =
                 `\n\n${snippet}\n` +
                 "上記の実ファイル行をそのまま search にコピーして再試行してください。";
             }
           } else if (result.error.includes("複数箇所")) {
-            const matchLines = findMatchLineNumbers(state.contentLf, search);
+            const matchLines =
+              result.matchLines && result.matchLines.length > 0
+                ? result.matchLines
+                : findMatchLineNumbers(state.contentLf, search);
             if (matchLines.length > 0) {
               extra = `\n一致した行: ${matchLines
                 .map((n) => `L${n}`)
@@ -137,30 +148,39 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
           return {
             ok: false,
             output: `ERROR: ${result.error} (${target})${hintText}${extra}\n(apply_patch: no files were modified)`,
+            meta: { failureCategory },
           };
         }
         // Read-before-edit: the target file, or every hunk's line range, must
-        // have been read this session (an approximate/over-truncated scan needs
-        // a full read because the affected lines are not exactly known).
+        // have been read this session.
+        const effectiveRanges = scan.truncated
+          ? []
+          : result.matchedRanges && result.matchedRanges.length > 0
+            ? result.matchedRanges
+            : scan.ranges;
         const readGuard = editReadGuardError(
           ctx.session,
           target,
           "apply_patch",
-          scan.truncated || result.trimmedFallback ? [] : scan.ranges,
+          effectiveRanges,
           scan.truncated
             ? "一致箇所が多すぎて編集対象行を特定できない"
-            : result.trimmedFallback
-              ? "末尾空白を無視した近似一致のみ該当"
-              : "編集対象の行範囲が未読",
+            : result.indentFallback
+              ? "インデント差異を吸収した編集対象行が未読"
+              : result.trimmedFallback
+                ? "末尾空白を無視した編集対象行が未読"
+                : "編集対象の行範囲が未読",
         );
         if (readGuard) {
           return {
             ok: false,
             output: `${readGuard}\n(apply_patch: no files were modified)`,
+            meta: { failureCategory: "guard_rejected" },
           };
         }
 
         if (result.trimmedFallback) state.trimmedFallback = true;
+        if (result.indentFallback) state.indentFallback = true;
         state.contentLf = result.updated;
         state.replacements += result.replaced;
       }
@@ -258,17 +278,27 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
       const lines = writes.map(
         (w) =>
           `patched ${w.state.target} (${w.state.replacements} replacement(s); backup: ${w.backupPath})` +
-          (w.state.trimmedFallback
-            ? " [末尾空白を無視した近似一致で適用]"
-            : ""),
+          (w.state.indentFallback
+            ? " [インデント差異を吸収して適用しました]"
+            : w.state.trimmedFallback
+              ? " [末尾空白を無視した近似一致で適用]"
+              : ""),
       );
       for (const state of unchanged) {
         lines.push(`unchanged ${state.target} (no diff; skipped backup/write)`);
       }
+      const anyIndent = writes.some((w) => w.state.indentFallback);
+      const anyTrimmed = writes.some((w) => w.state.trimmedFallback);
+      const matchMode = anyIndent
+        ? ("indent" as const)
+        : anyTrimmed
+          ? ("trimmed" as const)
+          : ("exact" as const);
       if (writes.length === 0) {
         return {
           ok: true,
           output: lines.join("\n") || "apply_patch: no files were modified",
+          meta: { matchMode: "exact" },
         };
       }
       let output = lines.join("\n");
@@ -283,7 +313,7 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
           diagnostics,
         );
       }
-      return { ok: true, output };
+      return { ok: true, output, meta: { matchMode } };
     },
   };
 }

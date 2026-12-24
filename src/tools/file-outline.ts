@@ -736,7 +736,7 @@ export function createFileOutlineTool(): HarnessTool<FileOutlineInput> {
   return {
     name: "file_outline",
     description:
-      "ファイルの構造アウトライン（関数・クラス・メソッド・インターフェース・型・export・見出し）を1始まりの行範囲付きで返す。大きなファイル全体を読まずに read_file(offset, limit) で目的の箇所へ直接ジャンプできる。",
+      "ファイル構造把握の既定ツール（bash より常にこちら）。関数・クラス・型・export の1始まり行範囲を返し、read_file(offset, limit) へ直接ジャンプできる。",
     inputSchema: FileOutlineInputSchema,
     async execute(args, ctx) {
       const { absPath: src, matchedRoot } = resolveReadablePathWithRoot(

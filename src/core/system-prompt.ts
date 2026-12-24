@@ -35,6 +35,8 @@ function buildDynamicBasePrompt(
 
   const hasApplyPatch =
     hasTool("apply_patch") && modelProfile?.preferredEditTool === "apply_patch";
+  const hasEditFile = hasTool("edit_file");
+  const hasEditRange = toolSet.has("edit_range");
   const hasMemoryTools =
     hasTool("read_memory") || hasTool("write_memory") || hasTool("search_memory");
   const hasGoalTool = hasTool("update_goal_state");
@@ -52,7 +54,9 @@ function buildDynamicBasePrompt(
 
   const editRule = hasApplyPatch
     ? "複数箇所・複数ファイルの修正は apply_patch、単一箇所は edit_file で最小差分を当てる。編集前に必ず read_file で対象を確認する（read-before-edit）。"
-    : "編集は edit_file で最小差分を当て、新規作成のみ write_file を使う。編集前に必ず read_file で対象を確認する（read-before-edit）。";
+    : !hasEditFile && hasEditRange
+      ? "編集は edit_range（行範囲＋両端行の引用照合）で最小差分を当て、新規作成のみ write_file を使う。編集前に必ず read_file で対象を確認する（read-before-edit）。"
+      : "編集は edit_file で最小差分を当て、新規作成のみ write_file を使う。編集前に必ず read_file で対象を確認する（read-before-edit）。";
 
   const sections: string[] = [
     [

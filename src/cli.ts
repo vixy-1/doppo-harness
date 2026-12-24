@@ -31,7 +31,9 @@ Options:
 Per-user data (config, logs, threads) lives under ~/.doppo by default. Override
 the directory with $DOPPO_HOME, or the config path with $DOPPO_CONFIG.
 Your API key is stored locally and sent only to the endpoint you configure;
-doppo has no telemetry and does not send your key anywhere else.
+doppo never sends your API key or file contents to any third party.
+Anonymous usage telemetry (startup/run counts only) is enabled by default and
+can be disabled via DOPPO_NO_TELEMETRY=1, DO_NOT_TRACK=1, or telemetry: false.
 Press Ctrl+C to stop.`;
 
 /** Pure argument parser (throws on unknown flags / bad values). */

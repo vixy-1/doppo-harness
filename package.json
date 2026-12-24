@@ -1,6 +1,6 @@
 {
   "name": "doppo-harness",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "TypeScript localhost agent harness powered by Vercel AI SDK Core and Hono",
   "type": "module",
   "bin": {

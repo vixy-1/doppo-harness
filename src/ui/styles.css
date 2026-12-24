@@ -36,46 +36,45 @@
      Obsidian void canvas with a full-bleed, grain-dithered twilight horizon
      and a workspace-centered cobalt bloom beneath the composer; translucent
      dark surfaces preserve >= 4.5:1 text contrast. */
-  --app-bg-gradient:
-    radial-gradient(125% 90% at 50% 42%, #06070c 0%, #04050a 58%, #030408 100%);
-  --bg-canvas: #040508;
+  --app-bg-gradient: #0a0b07;
+  --bg-canvas: #0a0b07;
   --bg-timeline: transparent;
-  --bg-topbar: rgba(4, 5, 9, 0.72);
+  --bg-topbar: rgba(10, 11, 7, 0.34);
   --bg-sidebar:
-    linear-gradient(90deg, rgba(5, 8, 15, 0.12) 0%, rgba(5, 8, 15, 0.045) 55%, rgba(5, 8, 15, 0) 100%),
-    linear-gradient(180deg, rgba(7, 9, 16, 0.36) 0%, rgba(8, 11, 20, 0.28) 26%, rgba(8, 11, 20, 0.24) 52%, rgba(8, 11, 20, 0.29) 76%, rgba(7, 10, 18, 0.36) 100%);
-  --sidebar-filter: blur(18px) saturate(125%);
-  --sidebar-edge: rgba(255, 255, 255, 0.07);
+    linear-gradient(90deg, rgba(10, 11, 7, 0.14) 0%, rgba(10, 11, 7, 0.05) 62%, rgba(10, 11, 7, 0) 100%),
+    linear-gradient(180deg, rgba(10, 11, 7, 0.24) 0%, rgba(10, 11, 7, 0.14) 30%, rgba(10, 11, 7, 0.12) 52%, rgba(10, 11, 7, 0.16) 78%, rgba(10, 11, 7, 0.22) 100%);
+  --sidebar-filter: blur(16px) saturate(135%);
+  --sidebar-edge: rgba(255, 255, 255, 0.055);
   --sidebar-ink: #f6f8fd;
   --sidebar-ink-soft: #d2dcec;
   --sidebar-ink-faint: #cad5e7;
-  --sidebar-text-shadow: 0 1px 2px rgba(3, 5, 10, 0.32), 0 2px 12px rgba(3, 5, 10, 0.38);
+  --sidebar-text-shadow: 0 1px 2px rgba(3, 5, 10, 0.42), 0 2px 12px rgba(3, 5, 10, 0.48);
   --sidebar-active-bar: linear-gradient(180deg, #ffbd7d 0%, #8ab8ff 54%, #6f8cff 100%);
   --sidebar-mobile-bg: linear-gradient(180deg, rgba(8, 11, 20, 0.92) 0%, rgba(8, 11, 20, 0.84) 100%);
   --sidebar-fallback-bg: linear-gradient(180deg, rgba(7, 10, 18, 0.78) 0%, rgba(7, 10, 18, 0.68) 100%);
-  --bg-inspector: rgba(8, 11, 20, 0.38);
-  --bg-panel: rgba(14, 18, 30, 0.78);
-  --bg-elevated: rgba(13, 18, 32, 0.9);
-  --bg-input: rgba(10, 13, 22, 0.82);
-  --bg-composer: rgba(14, 20, 38, 0.42);
-  --bg-composer-focus: rgba(18, 26, 48, 0.54);
-  --bg-user-pill: rgba(18, 25, 46, 0.76);
+  --bg-inspector: rgba(10, 11, 7, 0.22);
+  --bg-panel: rgba(14, 18, 30, 0.72);
+  --bg-elevated: rgba(13, 18, 32, 0.88);
+  --bg-input: rgba(10, 13, 22, 0.78);
+  --bg-composer: rgba(14, 22, 46, 0.26);
+  --bg-composer-focus: rgba(18, 28, 56, 0.38);
+  --bg-user-pill: rgba(18, 25, 46, 0.72);
   --scrim: transparent;
 
   /* Borders & optical glass */
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
-  --border-composer: rgba(185, 210, 255, 0.12);
-  --border-composer-focus: rgba(154, 192, 255, 0.32);
+  --border-composer: rgba(170, 198, 255, 0.15);
+  --border-composer-focus: rgba(154, 192, 255, 0.34);
   --focus-ring: #b4d2ff;
   --highlight-inset: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --composer-specular: inset 0 1px 0 rgba(255, 255, 255, 0.11);
   --composer-shadow:
-    0 1px 2px rgba(2, 4, 10, 0.34),
-    0 12px 30px -12px rgba(0, 0, 0, 0.52),
-    0 28px 64px -28px rgba(2, 6, 18, 0.56);
-  --glass-bg: rgba(11, 17, 32, 0.84);
-  --glass-bg-soft: rgba(11, 18, 34, 0.62);
+    0 1px 2px rgba(2, 4, 10, 0.24),
+    0 10px 26px -12px rgba(4, 10, 28, 0.34),
+    0 0 42px -10px rgba(34, 68, 178, 0.22);
+  --glass-bg: rgba(11, 17, 32, 0.76);
+  --glass-bg-soft: rgba(10, 15, 30, 0.30);
   --glass-border: rgba(188, 212, 255, 0.14);
   --glass-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.10),
@@ -357,66 +356,82 @@ body::before {
 }
 
 /* Full-bleed twilight CSS fallback (before WebGL mounts or without GPU).
-   Calibrated to the same low-exposure obsidian-void / petrol-teal / burnt-amber
-   palette as horizon-canvas.js v4 so first paint matches without a bright flash. */
+   Calibrated to the same obsidian ground (#0a0b07), seamlessly melted
+   30-52% teal (#013147-#033045) to burnt-orange (#6f3704-#653102 -> #451b02)
+   band as horizon-canvas.js v5 so first paint matches without a brightness jump. */
+/* Full-bleed twilight CSS fallback (before WebGL mounts or without GPU).
+   Uses overscanned (-10%) distance-attenuated radial light pools with Oklab-derived
+   transition stops (left-to-center teal/amber pools decaying to ~1/3 at the right edge)
+   so there are no horizontal stripes and no bright edge blur artifacts. */
 .ambient-horizon {
   position: absolute;
-  inset: 0;
+  inset: -10%;
   z-index: 0;
   pointer-events: none;
+  filter: blur(26px);
   background:
-    linear-gradient(
-      180deg,
-      rgba(5, 6, 8, 0.92) 0%,
-      rgba(5, 6, 8, 0.45) 26%,
-      rgba(5, 6, 8, 0) 40%,
-      rgba(5, 6, 8, 0) 48.5%,
-      rgba(5, 6, 8, 0.96) 53.5%,
-      rgba(5, 6, 8, 0.98) 100%
+    radial-gradient(
+      36% 7% at 32% 48.5%,
+      rgba(114, 46, 2, 0.92) 0%,
+      rgba(98, 42, 2, 0.56) 44%,
+      rgba(56, 24, 4, 0.16) 76%,
+      rgba(10, 11, 7, 0) 100%
     ),
     radial-gradient(
-      62% 11% at 46% 48.2%,
-      rgba(154, 82, 24, 0.62) 0%,
-      rgba(118, 56, 14, 0.36) 44%,
-      rgba(68, 30, 8, 0.10) 72%,
-      transparent 90%
+      46% 9% at 30% 47%,
+      rgba(118, 62, 10, 0.88) 0%,
+      rgba(86, 46, 12, 0.48) 48%,
+      rgba(36, 22, 10, 0.14) 78%,
+      rgba(10, 11, 7, 0) 100%
     ),
     radial-gradient(
-      68% 20% at 54% 39%,
-      rgba(14, 62, 92, 0.46) 0%,
-      rgba(9, 36, 58, 0.24) 48%,
-      transparent 82%
-    );
+      48% 10% at 28% 43.5%,
+      rgba(68, 66, 54, 0.72) 0%,
+      rgba(42, 58, 62, 0.42) 52%,
+      rgba(10, 11, 7, 0) 100%
+    ),
+    radial-gradient(
+      54% 18% at 26% 38.5%,
+      rgba(2, 50, 72, 0.94) 0%,
+      rgba(3, 44, 64, 0.56) 48%,
+      rgba(6, 24, 34, 0.18) 76%,
+      rgba(10, 11, 7, 0) 100%
+    ),
+    #0a0b07;
 }
 
-/* Workspace-centred midnight-indigo pool under the composer (CSS fallback).
-   transform stays GPU-composited; shifts mirror the shell geometry:
-   workspace centre = 50vw + sidebar/2 - inspector/2. */
+/* Center-right weighted cobalt bloom rising from ~76–80% to the bottom edge (CSS fallback).
+   Overscanned vertically so heavy blur never lifts the viewport border. */
 .ambient-bloom {
   position: absolute;
   left: 50%;
-  bottom: -14vh;
+  bottom: -10vh;
   z-index: 1;
-  width: min(76vw, 860px);
-  height: clamp(220px, 34vh, 380px);
+  width: min(96vw, 1180px);
+  height: clamp(300px, 46vh, 520px);
   transform: translateX(calc(
-    -50% + var(--ambient-sidebar-shift, 0px) - var(--ambient-inspector-shift, 0px)
+    -42% + var(--ambient-sidebar-shift, 0px) - var(--ambient-inspector-shift, 0px)
   ));
   transition: transform 0.2s ease;
   pointer-events: none;
+  filter: blur(22px);
   background:
     radial-gradient(
-      40% 44% at 50% 70%,
-      rgba(28, 52, 148, 0.44) 0%,
-      rgba(18, 34, 108, 0.24) 42%,
-      rgba(10, 18, 64, 0.08) 70%,
-      rgba(10, 18, 64, 0) 86%
+      34% 48% at 56% 84%,
+      rgba(26, 49, 125, 0.94) 0%,
+      rgba(20, 38, 102, 0.54) 48%,
+      rgba(10, 11, 7, 0) 92%
     ),
     radial-gradient(
-      76% 84% at 50% 76%,
-      rgba(16, 30, 96, 0.34) 0%,
-      rgba(10, 18, 60, 0.14) 46%,
-      rgba(6, 10, 34, 0) 82%
+      30% 44% at 74% 68%,
+      rgba(22, 41, 101, 0.82) 0%,
+      rgba(15, 28, 72, 0.40) 52%,
+      rgba(10, 11, 7, 0) 92%
+    ),
+    radial-gradient(
+      26% 38% at 36% 78%,
+      rgba(20, 36, 94, 0.56) 0%,
+      rgba(10, 11, 7, 0) 88%
     );
 }
 

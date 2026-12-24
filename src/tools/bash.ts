@@ -167,7 +167,7 @@ export function bashDescriptionForPlatform(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const shellLabel = platform === "win32" ? "PowerShell" : "シェル (sh)";
-  return `${shellLabel}コマンドを1つ実行する。既定タイムアウト30秒、出力は16000文字で自動的に切り詰め。ファイル検索は repo_overview / find_files / grep_search を優先。`;
+  return `${shellLabel}でビルド・テスト・git等のコマンドを1つ実行する（既定30秒、出力16000文字上限）。ファイルの読み取り・編集・検索には使わない（専用ツールを使う）。`;
 }
 
 export function createBashTool(

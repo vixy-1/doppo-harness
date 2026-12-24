@@ -1,6 +1,15 @@
+import path from "node:path";
 import { DEFAULT_PROMPT, type Settings, type ToolProtocol } from "../config/settings.js";
 import type { LogWriter } from "../observability/jsonl-logger.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
+import {
+  classifyToolFailure,
+  isEditToolName,
+  type AdaptiveMetricsWriter,
+  type ToolExecutionMeta,
+  type ToolFailureCategory,
+} from "../observability/adaptive-metrics.js";
+import { normalizeFsPath } from "../tools/safety/path-utils.js";
 import type {
   RequestBashApprovalFn,
   SpawnSubagentFn,
@@ -37,9 +46,11 @@ import {
   COMPACTION_RESUME_PROMPT,
   EMPTY_TURN_NUDGE,
   ensureResumeHandoff,
-  hasPriorToolWork,
+  isBlankOrFillerReply,
   isEmptyTurn,
+  isGreetingOrSmallTalkUserMessage,
   isUnfinishedTurn,
+  lastRealUserText,
   MAX_EMPTY_TURN_RETRIES,
 } from "./turn-recovery.js";
 import { autoContinueMessage, pendingWork } from "./goal-store.js";
@@ -50,9 +61,17 @@ import type { CheckpointStore } from "./checkpoint-store.js";
 import { calculateUsageCost } from "./cost-tracker.js";
 import type { RunAuditorFn } from "./auditor.js";
 import {
+  evaluateEditVerifyReuse,
+  formatReusedVerificationBlock,
+  formatReuseSkippedNote,
+} from "./decision-reuse.js";
+import {
   adaptRegistryForModel,
+  applyEditFormatToProfile,
+  filterRegistryForEditFormat,
   getModelProfile,
   resolveEffectiveMaxTokens,
+  type EditFormatMode,
 } from "./model-adapter.js";
 import { BackgroundProcessManager } from "../tools/background-process.js";
 import {
@@ -137,6 +156,22 @@ export interface RunAgentLoopParams {
    * or verdict.
    */
   finalTurnWrapUpPrompt?: string;
+  /**
+   * Optional local-only JSONL writer for per-model-family tool/run metrics.
+   * Strictly separated from remote telemetry.
+   */
+  adaptiveMetrics?: AdaptiveMetricsWriter;
+  /**
+   * Optional override for `modelProfile.maxToolOutputChars` (used by
+   * benchmarks and tests to compare truncation limits cleanly).
+   */
+  maxToolOutputCharsOverride?: number;
+  /**
+   * Optional edit-format pin for controlled A/B benchmarking (`"edit_file"` or
+   * `"edit_range"`). Omitted or `"all"` keeps all editing tools available across
+   * every model family.
+   */
+  editFormat?: EditFormatMode;
 }
 
 export interface MicroCompactionGateInput {
@@ -215,6 +250,8 @@ export interface AgentLoopResult {
     | "audit_failed"
     | "error";
   totalTurns: number;
+  /** Number of intermediate model calls eliminated via Guarded Decision Reuse. */
+  skippedModelCalls: number;
   usage: TurnUsage;
   error?: string;
 }
@@ -312,6 +349,37 @@ function extractFileChanges(
     return records;
   }
 
+  if (toolName === "edit_range") {
+    if (!ok) {
+      if (output.includes("rolled back")) {
+        const argPath =
+          parsedArgs &&
+          typeof parsedArgs === "object" &&
+          "path" in parsedArgs &&
+          typeof (parsedArgs as Record<string, unknown>).path === "string"
+            ? String((parsedArgs as Record<string, unknown>).path)
+            : "(edit_range)";
+        return [{ path: argPath, action: "rolled_back", timestamp }];
+      }
+      return [];
+    }
+    const records: FileChangeRecord[] = [];
+    const re = /^edited\s+(.+?)\s+\(\d+\s+ranges?:\s+[^;]+;\s+backup:\s+(.+?)\)(?:\s+\[[^\n]*\])?$/gm;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(output)) !== null) {
+      const backupPath = match[2]?.trim();
+      records.push({
+        path: match[1]!.trim(),
+        action: "edited",
+        ...(backupPath !== undefined && backupPath.length > 0
+          ? { backupPath }
+          : {}),
+        timestamp,
+      });
+    }
+    return records;
+  }
+
   if (toolName !== "edit_file" && toolName !== "write_file") {
     return [];
   }
@@ -382,12 +450,17 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
   // Model adaptation is resolved exactly once per run: the profile and the
   // effective max_tokens never change mid-run, keeping the request stable.
-  const modelProfile = getModelProfile(settings);
+  const modelProfile = applyEditFormatToProfile(
+    getModelProfile(settings),
+    params.editFormat,
+  );
   const effectiveMaxTokens = resolveEffectiveMaxTokens(settings);
-  const adaptedRegistry =
+  const adaptedRegistry = filterRegistryForEditFormat(
     params.enableModelAdaptation === false
       ? registry
-      : adaptRegistryForModel(registry, modelProfile);
+      : adaptRegistryForModel(registry, modelProfile),
+    params.editFormat,
+  );
   // Token/output/parse-error adaptations apply by default; dynamic XML prompt
   // assembly & model directives are opt-in via `enableModelAdaptation === true`,
   // so legacy runs keep `system === settings.system_prompt` byte-for-byte.
@@ -460,10 +533,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   // Adapt tool surface per model family on real runs (opt-in via
   // `enableModelAdaptation`) so e.g. Claude/DeepSeek/Gemini/Local avoid
   // redundant or low-accuracy tools while keeping existing tests unchanged.
-  const effectiveRegistry =
+  // An explicit `editFormat` pin always filters the exposed edit surface so A/B
+  // runs fix the edit format cleanly in both live and mock modes.
+  const effectiveRegistry = filterRegistryForEditFormat(
     params.enableModelAdaptation === true
       ? adaptRegistryForModel(registry, modelProfile)
-      : registry;
+      : registry,
+    params.editFormat,
+  );
 
   // The protocol can be downgraded to `text` mid-run when a provider that the
   // user configured as `openai` turns out to emit text-embedded tool calls
@@ -522,6 +599,112 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   let emptyTurnRetries = 0;
   let auditorRetries = 0;
   let mutatingToolUsedThisRun = false;
+  let toolSucceededThisRun = false;
+  let lastEmptyRetryText: string | null = null;
+  let metricsToolCalls = 0;
+  let metricsToolFailures = 0;
+  let metricsIndentAbsorptions = 0;
+  let metricsShiftAbsorptions = 0;
+  let metricsSkippedModelCalls = 0;
+  const retryingEditTargets = new Set<string>();
+  const metricsDecisionReuseRejections: Record<string, number> = Object.create(
+    null,
+  ) as Record<string, number>;
+  const metricsFailureCounts: Partial<Record<ToolFailureCategory, number>> = {};
+  const effectiveMaxToolOutputChars =
+    params.maxToolOutputCharsOverride !== undefined &&
+    Number.isFinite(params.maxToolOutputCharsOverride) &&
+    params.maxToolOutputCharsOverride >= 500
+      ? Math.trunc(params.maxToolOutputCharsOverride)
+      : modelProfile.maxToolOutputChars;
+  const resolveEditAttemptKey = (toolName: string, parsedArgs: unknown): string => {
+    if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+      return `${toolName}::(unknown)`;
+    }
+    const rec = parsedArgs as Record<string, unknown>;
+    const rawPaths: string[] = [];
+    const topPath =
+      typeof rec.path === "string" && rec.path.trim() ? rec.path.trim() : undefined;
+    if (Array.isArray(rec.edits) && rec.edits.length > 0) {
+      for (const item of rec.edits) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const p = (item as Record<string, unknown>).path;
+          const chosen =
+            typeof p === "string" && p.trim() ? p.trim() : topPath;
+          if (chosen) rawPaths.push(chosen);
+        }
+      }
+    } else if (topPath) {
+      rawPaths.push(topPath);
+    }
+    if (rawPaths.length === 0) return `${toolName}::(unknown)`;
+    const normalized = [...new Set(rawPaths.map((p) => normalizeFsPath(path.resolve(rootDir, p))))].sort();
+    return `${toolName}::${normalized.join("|")}`;
+  };
+  const recordAdaptiveToolMetric = async (entry: {
+    toolName: string;
+    parsedArgs?: unknown;
+    ok: boolean;
+    output: string;
+    durationMs: number;
+    outputChars: number;
+    truncated: boolean;
+    meta?: ToolExecutionMeta;
+  }): Promise<void> => {
+    metricsToolCalls += 1;
+    let firstAttempt: boolean | undefined;
+    if (isEditToolName(entry.toolName)) {
+      const attemptKey = resolveEditAttemptKey(entry.toolName, entry.parsedArgs);
+      firstAttempt = !retryingEditTargets.has(attemptKey);
+      if (entry.ok) {
+        retryingEditTargets.delete(attemptKey);
+      } else {
+        retryingEditTargets.add(attemptKey);
+      }
+    }
+    let failureCategory: ToolFailureCategory | undefined;
+    if (!entry.ok) {
+      metricsToolFailures += 1;
+      failureCategory = classifyToolFailure(
+        entry.toolName,
+        entry.output,
+        entry.meta?.failureCategory,
+      );
+      metricsFailureCounts[failureCategory] =
+        (metricsFailureCounts[failureCategory] ?? 0) + 1;
+    } else if (entry.meta?.matchMode === "indent") {
+      metricsIndentAbsorptions += 1;
+    } else if (entry.meta?.matchMode === "shifted") {
+      metricsShiftAbsorptions += 1;
+    }
+    if (!params.adaptiveMetrics) return;
+    try {
+      await params.adaptiveMetrics.write({
+        type: "tool_metric",
+        timestamp: new Date().toISOString(),
+        modelFamily: modelProfile.family,
+        provider: settings.provider,
+        model: settings.model,
+        toolName: entry.toolName,
+        ok: entry.ok,
+        ...(firstAttempt !== undefined ? { firstAttempt } : {}),
+        ...(failureCategory !== undefined ? { failureCategory } : {}),
+        ...(entry.ok && entry.meta?.matchMode !== undefined
+          ? { matchMode: entry.meta.matchMode }
+          : {}),
+        ...(entry.meta?.reused === true ? { reused: true } : {}),
+        durationMs: entry.durationMs,
+        outputChars: entry.outputChars,
+        truncated: entry.truncated,
+      });
+    } catch (err) {
+      console.warn(
+        `[agent-loop] failed to write adaptive tool metric: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  };
   const maxAuditorRetries = Math.max(0, params.maxAuditorRetries ?? 2);
   // Auto-compaction backoff state. Without this, a history that is still over
   // the threshold immediately after a compaction re-summarizes every turn.
@@ -612,8 +795,22 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     });
   };
 
+  const deferredSteer: Array<{ text: string; images?: ImageAttachment[] }> = [];
+
+  const peekPendingSteer = (): boolean => {
+    const incoming = params.popSteerMessages?.() ?? [];
+    if (incoming.length > 0) {
+      deferredSteer.push(...incoming);
+    }
+    return deferredSteer.length > 0;
+  };
+
   const applySteerMessages = (): number => {
-    const pending = params.popSteerMessages?.() ?? [];
+    const incoming = params.popSteerMessages?.() ?? [];
+    const pending =
+      deferredSteer.length > 0
+        ? [...deferredSteer.splice(0), ...incoming]
+        : incoming;
     for (const item of pending) {
       const msg: Extract<Msg, { role: "user" }> = {
         role: "user",
@@ -875,9 +1072,21 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       thinkingActive = true;
       emit({ type: "status", status: "thinking", startedAt: thinkingStartedAt });
 
-      let streamedText = "";
+      let emittedText = "";
+      let suppressedPrefixBuffer = "";
       let sawOutputStream = false;
       let turnReasoning = "";
+      const dedupeTarget = lastEmptyRetryText;
+      const emitVisibleDelta = (chunk: string): void => {
+        if (!chunk) return;
+        if (!sawOutputStream) {
+          sawOutputStream = true;
+          endThinking();
+          emit({ type: "status", status: "idle" });
+        }
+        emittedText += chunk;
+        emit({ type: "delta", text: chunk });
+      };
       const turnResult = await llmClient.streamTurn(
         {
           system: prompt.system,
@@ -887,14 +1096,25 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           abortSignal,
         },
         (delta) => {
-          if (!sawOutputStream) {
-            sawOutputStream = true;
-            // First visible text ends the thinking phase for the UI.
-            endThinking();
-            emit({ type: "status", status: "idle" });
+          if (dedupeTarget !== null && emittedText.length === 0) {
+            // Right after an empty-turn retry, hold deltas ONLY while the
+            // streamed output is still a prefix (or trailing-whitespace
+            // match) of the previous turn's already-displayed text; flush
+            // immediately the moment it diverges.
+            suppressedPrefixBuffer += delta;
+            const trimmedStart = suppressedPrefixBuffer.trimStart();
+            if (
+              dedupeTarget.startsWith(trimmedStart) ||
+              suppressedPrefixBuffer.trim() === dedupeTarget
+            ) {
+              return;
+            }
+            const toFlush = suppressedPrefixBuffer;
+            suppressedPrefixBuffer = "";
+            emitVisibleDelta(toFlush);
+            return;
           }
-          streamedText += delta;
-          emit({ type: "delta", text: delta });
+          emitVisibleDelta(delta);
         },
         (reasoningDelta) => {
           // Accumulate this turn's reasoning (capped) for DeepSeek-style
@@ -924,17 +1144,28 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
 
       // Progress narration: guarantee the text part reaches the UI before any
-      // tool runs, even for providers that return the text without streaming it.
+      // tool runs, even for providers that return the text without streaming it,
+      // while suppressing exact duplicate final text repeated after an
+      // empty-turn recovery nudge.
       const fullText = turnResult.text ?? "";
-      if (fullText && !streamedText) {
-        emit({ type: "status", status: "idle" });
-        emit({ type: "delta", text: fullText });
-      } else if (
-        fullText.length > streamedText.length &&
-        fullText.startsWith(streamedText)
-      ) {
-        emit({ type: "status", status: "idle" });
-        emit({ type: "delta", text: fullText.slice(streamedText.length) });
+      const isExactRetryDuplicate =
+        dedupeTarget !== null &&
+        turnResult.toolCalls.length === 0 &&
+        fullText.trim() === dedupeTarget;
+      if (!isExactRetryDuplicate) {
+        if (suppressedPrefixBuffer) {
+          const toFlush = suppressedPrefixBuffer;
+          suppressedPrefixBuffer = "";
+          emitVisibleDelta(toFlush);
+        }
+        if (fullText && !emittedText) {
+          emitVisibleDelta(fullText);
+        } else if (
+          fullText.length > emittedText.length &&
+          fullText.startsWith(emittedText)
+        ) {
+          emitVisibleDelta(fullText.slice(emittedText.length));
+        }
       }
 
       let calls: ToolCall[] = isForcedFinalWrapUp ? [] : turnResult.toolCalls;
@@ -987,8 +1218,12 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         content: fullText || null,
         calls: protocol === "text" ? [] : calls,
       };
-      if (calls.length > 0 && turnReasoning.trim().length > 0) {
+      if (assistantMessage.calls.length > 0 && turnReasoning.trim().length > 0) {
         assistantMessage.reasoning = turnReasoning;
+        const activeModel = settings.model.trim();
+        if (activeModel.length > 0) {
+          assistantMessage.reasoningModel = activeModel;
+        }
       }
       session.push(assistantMessage);
 
@@ -1040,6 +1275,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           break;
         }
         const errMsg = `ERROR: ${parseErrors.join("; ")}. JSON内のダブルクォート等を正しくエスケープするか、ファイル読み取りには read_file ツールを使って再試行してください。${modelProfile.parseErrorHint}`;
+        await recordAdaptiveToolMetric({
+          toolName: "parse_error",
+          ok: false,
+          output: errMsg,
+          durationMs: 0,
+          outputChars: errMsg.length,
+          truncated: false,
+          meta: { failureCategory: "parse_error" },
+        });
         emit({
           type: "notice",
           text: `ツール呼び出し JSON のパースに失敗したため再試行します: ${parseErrors[0]}`,
@@ -1065,8 +1309,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           continue;
         }
         // No tools and no clear final answer: nudge the model to continue
-        // instead of silently ending a half-finished task.
-        const emptyTurn = isEmptyTurn(fullText, 0, hasPriorToolWork(session.messages));
+        // instead of silently ending a half-finished task. After a successful
+        // tool execution in this run, concise factual answers are accepted.
+        // For pure greeting/small-talk user inputs, skip the nudge as long as
+        // the model gave a real non-filler reply (blank/filler replies still retry).
+        const latestUserInput = lastRealUserText(session.messages);
+        const nonEmptySmallTalkReply =
+          !toolSucceededThisRun &&
+          !isBlankOrFillerReply(fullText) &&
+          latestUserInput !== null &&
+          isGreetingOrSmallTalkUserMessage(latestUserInput);
+        const emptyTurn =
+          !nonEmptySmallTalkReply &&
+          isEmptyTurn(fullText, 0, toolSucceededThisRun);
         if (emptyTurn && emptyTurnRetries < MAX_EMPTY_TURN_RETRIES) {
           // A nudge only helps if there is another turn to consume it.
           if (turn >= maxSteps) {
@@ -1074,6 +1329,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             break;
           }
           emptyTurnRetries += 1;
+          lastEmptyRetryText = fullText.trim() || null;
           emit({
             type: "notice",
             text: `空振りターンを検知しました。続行を促します (${emptyTurnRetries}/${MAX_EMPTY_TURN_RETRIES})`,
@@ -1089,6 +1345,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           session.push({ role: "user", content: EMPTY_TURN_NUDGE });
           continue;
         }
+        lastEmptyRetryText = null;
         // Auto-continue: when the GOAL system says work is still open, keep
         // driving the loop with a synthetic continuation instruction instead of
         // ending the run while tasks remain.
@@ -1234,6 +1491,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
       // Tool progress counts as forward motion: reset the empty-turn budget.
       emptyTurnRetries = 0;
+      lastEmptyRetryText = null;
 
       const extractCheckpointTargetPaths = (
         toolName: string,
@@ -1245,6 +1503,34 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           return typeof rec.path === "string" && rec.path.trim()
             ? [rec.path.trim()]
             : [];
+        }
+        if (toolName === "edit_range") {
+          const paths: string[] = [];
+          const topPath =
+            typeof rec.path === "string" && rec.path.trim()
+              ? rec.path.trim()
+              : undefined;
+          if (Array.isArray(rec.edits)) {
+            for (const edit of rec.edits) {
+              if (
+                edit !== null &&
+                typeof edit === "object" &&
+                !Array.isArray(edit)
+              ) {
+                const editPath = (edit as Record<string, unknown>).path;
+                const chosen =
+                  typeof editPath === "string" && editPath.trim()
+                    ? editPath.trim()
+                    : topPath;
+                if (chosen) {
+                  paths.push(chosen);
+                }
+              }
+            }
+          } else if (topPath) {
+            paths.push(topPath);
+          }
+          return [...new Set(paths)];
         }
         if (toolName === "apply_patch") {
           const paths: string[] = [];
@@ -1299,6 +1585,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         : null;
 
       let trippedBreaker = false;
+      let turnHadFailure = false;
 
       type ToolOutcome = {
         call: ToolCall;
@@ -1306,8 +1593,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         ok: boolean;
         output: string;
         durationMs: number;
+        deduplicated: boolean;
         usage?: TurnUsage;
         images?: ImageAttachment[];
+        meta?: ToolExecutionMeta;
       };
 
       // Executes one tool (or a deduplicated stand-in) without touching history.
@@ -1333,6 +1622,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
         if (rawResult.ok) {
+          toolSucceededThisRun = true;
           dedup.record(call.name, parsedArgs, turn);
         }
         // Any workspace-mutating tool (including bash, background processes,
@@ -1349,9 +1639,23 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           ok: rawResult.ok,
           output: rawResult.output,
           durationMs: Date.now() - toolStart,
+          deduplicated: dup.duplicate,
           ...(rawResult.usage !== undefined ? { usage: rawResult.usage } : {}),
           ...(rawResult.images !== undefined ? { images: rawResult.images } : {}),
+          ...(rawResult.meta !== undefined ? { meta: rawResult.meta } : {}),
         };
+      };
+
+      const appendToTailToolMessage = (extra: string): void => {
+        const idx = session.messages.length - 1;
+        if (idx < 0) return;
+        const tail = session.messages[idx];
+        if (!tail) return;
+        if (tail.role === "tool") {
+          session.messages[idx] = { ...tail, output: `${tail.output}${extra}` };
+        } else if (tail.role === "user") {
+          session.messages[idx] = { ...tail, content: `${tail.content}${extra}` };
+        }
       };
 
       // Applies one completed outcome to the UI, logger, and history in order.
@@ -1362,7 +1666,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         const { call, parsedArgs, ok, output, durationMs, usage } = outcome;
         const truncated = contextManager.truncateOutput(
           output,
-          modelProfile.maxToolOutputChars,
+          effectiveMaxToolOutputChars,
         );
 
         if (usage) {
@@ -1430,6 +1734,17 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           outputChars: output.length,
           truncated: truncated.truncated,
           ...(ok ? {} : { error: truncated.text }),
+        });
+
+        await recordAdaptiveToolMetric({
+          toolName: call.name,
+          parsedArgs,
+          ok,
+          output,
+          durationMs,
+          outputChars: output.length,
+          truncated: truncated.truncated,
+          ...(outcome.meta !== undefined ? { meta: outcome.meta } : {}),
         });
 
         if (protocol === "text") {
@@ -1574,6 +1889,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           );
 
           for (const outcome of outcomes) {
+            if (!outcome.ok) turnHadFailure = true;
             if (await commitOutcome(outcome, trippedBreaker)) {
               trippedBreaker = true;
             }
@@ -1597,12 +1913,189 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           args: head.arguments,
         });
         reporter?.toolStart?.(head.name, argsSummary(head.arguments));
+        const earlierCallFailed = turnHadFailure;
         const outcome = await executeCall(head, headArgs);
+        if (!outcome.ok) turnHadFailure = true;
         if (await commitOutcome(outcome)) {
           trippedBreaker = true;
           break;
         }
         if (checkAbort()) break;
+
+        // Guarded Decision Reuse (single certified path): when `edit_file` or
+        // `edit_range` declares `verify_on_success` and every strict
+        // precondition passes, execute the pre-determined `bash` verification
+        // directly without an intermediate model round-trip. Any failed or
+        // ambiguous precondition fails closed and returns control immediately
+        // to the model.
+        if (head.name === "edit_file" || head.name === "edit_range") {
+          const reuseSourceTool = head.name;
+          const reuseEval = await evaluateEditVerifyReuse({
+            parsedArgs: headArgs,
+            editOk: outcome.ok,
+            editDeduplicated: outcome.deduplicated,
+            ...(outcome.meta?.editedFilePath !== undefined
+              ? { editedFilePath: outcome.meta.editedFilePath }
+              : {}),
+            ...(outcome.meta?.editedFileSha256 !== undefined
+              ? { editedFileSha256: outcome.meta.editedFileSha256 }
+              : {}),
+            ...(outcome.meta?.editedFiles !== undefined
+              ? { editedFiles: outcome.meta.editedFiles }
+              : {}),
+            ...(outcome.meta?.hasDiagnosticErrors !== undefined
+              ? { hasDiagnosticErrors: outcome.meta.hasDiagnosticErrors }
+              : {}),
+            isFinalCallInTurn: i === calls.length - 1,
+            earlierCallFailedInTurn: earlierCallFailed,
+            hasTurnParseErrors: parseErrors.length > 0,
+            aborted: abortSignal.aborted,
+            steeringPending: peekPendingSteer(),
+            bashAvailable: effectiveRegistry.has("bash"),
+            circuitBreakerTrippedForBash: (cmd) =>
+              circuitBreaker.check("bash", { command: cmd }).tripped,
+            rootDir,
+            bashApprovalMode: settings.bash_approval,
+            extraDirs: session.extraDirs,
+            ...(doppoHome !== undefined ? { doppoHome } : {}),
+          });
+
+          if (reuseEval.reuse) {
+            const bashArgs: { command: string; timeout_ms?: number } = {
+              command: reuseEval.spec.command,
+              ...(reuseEval.spec.timeout_ms !== undefined
+                ? { timeout_ms: reuseEval.spec.timeout_ms }
+                : {}),
+            };
+            const bashArgsRaw = JSON.stringify(bashArgs);
+            const verifyCallId = `${head.id}__verify`;
+            emit({
+              type: "tool-start",
+              id: verifyCallId,
+              name: "bash",
+              args: bashArgsRaw,
+            });
+            reporter?.toolStart?.("bash", reuseEval.spec.command);
+
+            const verifyStart = Date.now();
+            const bashRaw = await effectiveRegistry.execute(
+              "bash",
+              bashArgs,
+              toolCtx,
+            );
+            const verifyDurationMs = Date.now() - verifyStart;
+            dedup.recordMutation("bash", bashArgs, turn);
+            if (bashRaw.ok) {
+              toolSucceededThisRun = true;
+              mutatingToolUsedThisRun = true;
+            } else {
+              turnHadFailure = true;
+            }
+
+            const bashTruncated = contextManager.truncateOutput(
+              bashRaw.output,
+              effectiveMaxToolOutputChars,
+            );
+            emit({
+              type: "tool-end",
+              id: verifyCallId,
+              name: "bash",
+              output: bashTruncated.text,
+              ok: bashRaw.ok,
+              durationMs: verifyDurationMs,
+            });
+            reporter?.toolEnd?.({
+              name: "bash",
+              ok: bashRaw.ok,
+              durationMs: verifyDurationMs,
+              outputSummary: bashRaw.output,
+            });
+
+            await logger.write({
+              type: "tool",
+              timestamp: new Date().toISOString(),
+              turn,
+              name: "bash",
+              args: bashArgsRaw,
+              ok: bashRaw.ok,
+              durationMs: verifyDurationMs,
+              outputChars: bashRaw.output.length,
+              truncated: bashTruncated.truncated,
+              ...(bashRaw.ok ? {} : { error: bashTruncated.text }),
+            });
+            await logger.write({
+              type: "decision_reuse",
+              timestamp: new Date().toISOString(),
+              turn,
+              sourceTool: reuseSourceTool,
+              targetTool: "bash",
+              reused: true,
+              command: reuseEval.spec.command,
+              ok: bashRaw.ok,
+              durationMs: verifyDurationMs,
+            });
+            await recordAdaptiveToolMetric({
+              toolName: "bash",
+              ok: bashRaw.ok,
+              output: bashRaw.output,
+              durationMs: verifyDurationMs,
+              outputChars: bashRaw.output.length,
+              truncated: bashTruncated.truncated,
+              meta: { ...(bashRaw.meta ?? {}), reused: true },
+            });
+
+            metricsSkippedModelCalls += 1;
+            appendToTailToolMessage(
+              formatReusedVerificationBlock(
+                reuseEval.spec.command,
+                bashRaw.ok,
+                bashTruncated.text,
+              ),
+            );
+
+            if (!abortSignal.aborted) {
+              if (bashRaw.ok) {
+                circuitBreaker.recordSuccess("bash", bashArgs);
+                const breakerState = circuitBreaker.getState();
+                const cs = {
+                  state: breakerState.tripped
+                    ? ("tripped" as const)
+                    : ("ok" as const),
+                  count: breakerState.count,
+                  max: MAX_CIRCUIT_ERRORS,
+                };
+                session.setCircuitState(cs);
+                emit({ type: "circuit-status", ...cs });
+              } else if (
+                await recordCircuitFailure(
+                  "bash",
+                  bashArgs,
+                  (count) =>
+                    `サーキットブレーカー発動: bash が同一引数で ${count} 回連続エラーとなったため停止しました`,
+                )
+              ) {
+                trippedBreaker = true;
+                break;
+              }
+            }
+            if (checkAbort()) break;
+          } else if (reuseEval.requested) {
+            metricsDecisionReuseRejections[reuseEval.reason] =
+              (metricsDecisionReuseRejections[reuseEval.reason] ?? 0) + 1;
+            await logger.write({
+              type: "decision_reuse",
+              timestamp: new Date().toISOString(),
+              turn,
+              sourceTool: reuseSourceTool,
+              targetTool: "bash",
+              reused: false,
+              reason: reuseEval.reason,
+            });
+            appendToTailToolMessage(
+              formatReuseSkippedNote(reuseEval.reason, reuseEval.detail),
+            );
+          }
+        }
         i += 1;
       }
       } finally {
@@ -1627,6 +2120,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       // can correct it on the next turn instead of silently losing that call.
       if (parseErrors.length > 0 && turn < maxSteps) {
         const errMsg = `ERROR: ${parseErrors.join("; ")}. JSON内のダブルクォート等を正しくエスケープするか、ファイル読み取りには read_file ツールを使って再試行してください。${modelProfile.parseErrorHint}`;
+        await recordAdaptiveToolMetric({
+          toolName: "parse_error",
+          ok: false,
+          output: errMsg,
+          durationMs: 0,
+          outputChars: errMsg.length,
+          truncated: false,
+          meta: { failureCategory: "parse_error" },
+        });
         emit({
           type: "notice",
           text: `一部のツール呼び出し JSON のパースに失敗しました（有効な呼び出しは実行済み）: ${parseErrors[0]}`,
@@ -1699,6 +2201,40 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
     }
 
+    if (params.adaptiveMetrics) {
+      const hasReuseRejections =
+        Object.keys(metricsDecisionReuseRejections).length > 0;
+      try {
+        await params.adaptiveMetrics.write({
+          type: "run_metric",
+          timestamp: new Date().toISOString(),
+          modelFamily: modelProfile.family,
+          provider: settings.provider,
+          model: settings.model,
+          endReason,
+          turns: totalTurns,
+          toolCalls: metricsToolCalls,
+          toolFailures: metricsToolFailures,
+          failureCounts: { ...metricsFailureCounts },
+          indentAbsorptions: metricsIndentAbsorptions,
+          ...(metricsShiftAbsorptions > 0
+            ? { shiftAbsorptions: metricsShiftAbsorptions }
+            : {}),
+          skippedModelCalls: metricsSkippedModelCalls,
+          ...(hasReuseRejections
+            ? { decisionReuseRejections: { ...metricsDecisionReuseRejections } }
+            : {}),
+          usage: runUsage,
+        });
+      } catch (err) {
+        console.warn(
+          `[agent-loop] failed to write adaptive run metric: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
     try {
       await logger.write({
         type: "session_end",
@@ -1721,6 +2257,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   return {
     endReason,
     totalTurns,
+    skippedModelCalls: metricsSkippedModelCalls,
     usage: runUsage,
     ...(endError !== undefined ? { error: endError } : {}),
   };

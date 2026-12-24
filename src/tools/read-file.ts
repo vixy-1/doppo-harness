@@ -32,7 +32,7 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
   return {
     name: "read_file",
     description:
-      "ファイルを行番号付き（N | 内容）で読む。大きなファイルは offset / limit で範囲指定。",
+      "ファイル読み取りの既定ツール（読み取りは bash より常にこちら）。行番号付き（N | 内容）で返し、大きなファイルは offset / limit で範囲指定。",
     inputSchema: ReadFileInputSchema,
     async execute(args, ctx) {
       const { absPath: src, matchedRoot } = resolveReadablePathWithRoot(

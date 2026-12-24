@@ -14,7 +14,8 @@ type ListDirInput = z.infer<typeof ListDirInputSchema>;
 export function createListDirTool(): HarnessTool<ListDirInput> {
   return {
     name: "list_dir",
-    description: "ディレクトリ直下の一覧を返す。再帰検索は find_files を使う。",
+    description:
+      "ディレクトリ直下一覧の既定ツール（ls/dir 等の bash より常にこちら）。再帰検索は find_files を使う。",
     inputSchema: ListDirInputSchema,
     async execute(args, ctx) {
       const { absPath: dir, matchedRoot } = resolveReadablePathWithRoot(
