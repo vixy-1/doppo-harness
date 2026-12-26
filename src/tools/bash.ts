@@ -9,6 +9,7 @@ import {
   formatGateError,
   recordGateDecision,
 } from "./safety/pre-tool-gate.js";
+import { buildShellSandboxInvocation } from "./safety/sandbox-runner.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
 export const BASH_DEFAULT_TIMEOUT_MS = 30_000;
@@ -249,6 +250,27 @@ export function createBashTool(
         }
       }
 
+      // Build fail-closed OS sandbox invocation before launching any process.
+      const filteredEnv = buildChildEnv(process.env, ctx.bashEnvAllowlist);
+      const sandboxSpec = buildShellSandboxInvocation({
+        command: args.command,
+        rootDir: ctx.rootDir,
+        filteredEnv,
+        networkEgress: ctx.networkEgress ?? "deny",
+      });
+      if (!sandboxSpec.ok) {
+        recordGateDecision(ctx.onGateDecision, "bash", {
+          state: "indeterminate",
+          gate: "sandbox_runtime",
+          code: sandboxSpec.code,
+          reason: sandboxSpec.reason,
+        });
+        return {
+          ok: false,
+          output: `ERROR: bash: sandbox unavailable (${sandboxSpec.code}): ${sandboxSpec.reason}`,
+        };
+      }
+
       // Execution timeout starts AFTER approval succeeds so thinking/reviewing
       // the prompt never eats into the command's own timeout_ms budget.
       return new Promise((resolve) => {
@@ -273,36 +295,13 @@ export function createBashTool(
         let timer: NodeJS.Timeout | undefined;
         let forceTimer: NodeJS.Timeout | undefined;
 
-        // POSIX: run under `sh -c` in its own process group (detached) so the
-        // whole tree can be killed with `process.kill(-pid)`. Windows keeps
-        // PowerShell and kills via `taskkill /T`.
-        //
-        // Windows PowerShell encodes piped output with the console OEM code page
-        // by default, which turns non-ASCII (e.g. Japanese) output into mojibake
-        // once Node decodes it as UTF-8. Force UTF-8 on both streams first; the
-        // try/catch keeps a host without a usable console from failing outright.
         const isWindows = process.platform === "win32";
-        const command = isWindows
-          ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${args.command}`
-          : args.command;
-        const child = spawn(
-          isWindows ? "powershell" : "sh",
-          isWindows
-            ? [
-                "-NoProfile",
-                "-NoLogo",
-                "-NonInteractive",
-                "-Command",
-                command,
-              ]
-            : ["-c", command],
-          {
-            cwd: ctx.rootDir,
-            windowsHide: true,
-            detached: !isWindows,
-            env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
-          },
-        );
+        const child = spawn(sandboxSpec.command, sandboxSpec.args, {
+          cwd: sandboxSpec.cwd,
+          windowsHide: true,
+          detached: !isWindows,
+          env: sandboxSpec.env,
+        });
 
         const finish = (result: { ok: boolean; output: string }) => {
           if (finished) return;

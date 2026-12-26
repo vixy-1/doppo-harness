@@ -10,6 +10,7 @@ import {
   formatGateError,
   recordGateDecision,
 } from "./safety/pre-tool-gate.js";
+import { buildShellSandboxInvocation } from "./safety/sandbox-runner.js";
 
 const MAX_CONCURRENT_PROCESSES = 5;
 const MAX_BUFFER_CHARS = 32_000;
@@ -175,22 +176,33 @@ export class BackgroundProcessManager {
         }
       }
 
+      const filteredEnv = buildChildEnv(process.env, ctx.bashEnvAllowlist);
+      const sandboxSpec = buildShellSandboxInvocation({
+        command,
+        rootDir: ctx.rootDir,
+        filteredEnv,
+        networkEgress: ctx.networkEgress ?? "deny",
+      });
+      if (!sandboxSpec.ok) {
+        recordGateDecision(ctx.onGateDecision, "start_background_process", {
+          state: "indeterminate",
+          gate: "sandbox_runtime",
+          code: sandboxSpec.code,
+          reason: sandboxSpec.reason,
+        });
+        return {
+          ok: false,
+          error: `ERROR: background process: sandbox unavailable (${sandboxSpec.code}): ${sandboxSpec.reason}`,
+        };
+      }
+
       const isWindows = process.platform === "win32";
-      const shellCmd = isWindows
-        ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`
-        : command;
-      const child = spawn(
-        isWindows ? "powershell" : "sh",
-        isWindows
-          ? ["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", shellCmd]
-          : ["-c", shellCmd],
-        {
-          cwd: ctx.rootDir,
-          windowsHide: true,
-          detached: !isWindows,
-          env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
-        },
-      );
+      const child = spawn(sandboxSpec.command, sandboxSpec.args, {
+        cwd: sandboxSpec.cwd,
+        windowsHide: true,
+        detached: !isWindows,
+        env: sandboxSpec.env,
+      });
 
       const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
       const entry: ManagedProcess = {

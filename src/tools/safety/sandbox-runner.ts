@@ -8,12 +8,14 @@ import { isWithinRoot } from "./path-utils.js";
  * Default per-command OS resource limits enforced via systemd user scopes
  * (cgroup v2 `pids.max` + `memory.max`) around Linux bubblewrap sandboxes.
  */
-export const DEFAULT_SANDBOX_TASKS_MAX = 24;
-export const DEFAULT_SANDBOX_MEMORY_MAX = "512M";
+export const DEFAULT_SANDBOX_TASKS_MAX = 256;
+export const DEFAULT_SANDBOX_MEMORY_MAX = "256M";
+export const DEFAULT_SANDBOX_MEMORY_SWAP_MAX = "0";
 
 export interface SandboxResourceLimits {
   tasksMax?: number;
   memoryMax?: string;
+  memorySwapMax?: string;
 }
 
 export interface SandboxRuntimeInfo {
@@ -509,6 +511,8 @@ export function buildShellSandboxInvocation(
   if (limits !== false && runtime.systemdRunPath) {
     const tasksMax = limits?.tasksMax ?? DEFAULT_SANDBOX_TASKS_MAX;
     const memoryMax = limits?.memoryMax ?? DEFAULT_SANDBOX_MEMORY_MAX;
+    const memorySwapMax =
+      limits?.memorySwapMax ?? DEFAULT_SANDBOX_MEMORY_SWAP_MAX;
     return {
       ok: true,
       command: runtime.systemdRunPath,
@@ -519,6 +523,8 @@ export function buildShellSandboxInvocation(
         `TasksMax=${tasksMax}`,
         "-p",
         `MemoryMax=${memoryMax}`,
+        "-p",
+        `MemorySwapMax=${memorySwapMax}`,
         "--quiet",
         "--",
         runtime.bwrapPath,

@@ -4,10 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { z } from "zod";
+import type { NetworkEgressMode } from "../config/settings.js";
 import type { ImageAttachment } from "./types.js";
 import type { HarnessTool, ToolExecutionResult } from "../tools/registry.js";
 import { buildSafeChildEnv } from "../tools/safety/env-filter.js";
 import { recordGateDecision } from "../tools/safety/pre-tool-gate.js";
+import { buildMcpSandboxInvocation } from "../tools/safety/sandbox-runner.js";
 
 export interface McpServerConfig {
   name: string;
@@ -378,6 +380,7 @@ export class McpStdioClient {
   constructor(
     private readonly config: McpServerConfig,
     private readonly onUnexpectedExit?: (reason: string) => void,
+    private readonly networkEgress: NetworkEgressMode = "deny",
   ) {}
 
   get tools(): McpToolDescriptor[] {
@@ -429,12 +432,35 @@ export class McpStdioClient {
     const spawnArgs = useShell
       ? target.args.map((a) => (/\s/.test(a) ? `"${a}"` : a))
       : target.args;
+    const filteredEnv = buildMcpChildEnv(this.config.env);
 
-    const child = spawn(target.command, spawnArgs, {
+    let finalCommand = target.command;
+    let finalArgs = spawnArgs;
+    let finalEnv = filteredEnv;
+    let finalShell = useShell;
+    if (!useShell && process.platform === "linux") {
+      const sandboxSpec = buildMcpSandboxInvocation({
+        command: target.command,
+        args: spawnArgs,
+        filteredEnv,
+        networkEgress: this.networkEgress,
+      });
+      if (!sandboxSpec.ok) {
+        throw new Error(
+          `MCP server ${this.config.name}: sandbox unavailable (${sandboxSpec.code}): ${sandboxSpec.reason}`,
+        );
+      }
+      finalCommand = sandboxSpec.command;
+      finalArgs = sandboxSpec.args;
+      finalEnv = sandboxSpec.env;
+      finalShell = false;
+    }
+
+    const child = spawn(finalCommand, finalArgs, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildMcpChildEnv(this.config.env),
+      env: finalEnv,
       windowsHide: true,
-      shell: useShell,
+      shell: finalShell,
       detached: process.platform !== "win32",
     });
     this.child = child;
