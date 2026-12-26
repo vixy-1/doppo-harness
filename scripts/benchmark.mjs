@@ -20,6 +20,7 @@ import { ContextManager } from "../dist/core/context-manager.js";
 import { createAiSdkLlmClient } from "../dist/core/llm-client.js";
 import { detectModelFamily, getModelProfile } from "../dist/core/model-adapter.js";
 import { Session } from "../dist/core/session.js";
+import { runSubagent } from "../dist/core/subagent.js";
 import { summarizeAdaptiveMetrics } from "../dist/observability/adaptive-metrics.js";
 import {
   buildBenchmarkRunResult,
@@ -40,6 +41,7 @@ import {
 } from "../dist/observability/bench-eval.js";
 import { resolvePackageRoot } from "../dist/server/bootstrap.js";
 import { createDefaultRegistry } from "../dist/tools/index.js";
+import { HARD_DEV_TASKS, HARD_EVAL_TASKS } from "./bench-hard-tasks.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -127,8 +129,12 @@ function parseArgs(argv) {
         }
         opts.mockScenario = value;
       } else if (a === "--suite") {
-        if (!["standard", "long", "all"].includes(value)) {
-          throw new Error(`--suite must be standard|long|all (got: ${value})`);
+        if (
+          !["standard", "long", "all", "hard-dev", "hard-eval"].includes(value)
+        ) {
+          throw new Error(
+            `--suite must be standard|long|all|hard-dev|hard-eval (got: ${value})`,
+          );
         }
         opts.suite = value;
       } else if (a === "--edit-format") {
@@ -1954,6 +1960,61 @@ function createAdaptiveLargeFileMock() {
   };
 }
 
+function createCompactionAwareMock(script, summary, token) {
+  let step = 0;
+  let summaryCalls = 0;
+  return {
+    async streamTurn(req, onDelta) {
+      if (
+        typeof req.system === "string" &&
+        req.system.includes("コンテキスト圧縮担当")
+      ) {
+        summaryCalls += 1;
+        const text = summary;
+        onDelta(text);
+        return {
+          text,
+          toolCalls: [],
+          usage: { inputTokens: 400, outputTokens: 200, totalTokens: 600, cachedInputTokens: 0 },
+        };
+      }
+      const current = script[step++] ?? { final: "done" };
+      if (current.tool) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: `bench_call_${step}`,
+              name: current.tool,
+              arguments: JSON.stringify(current.args),
+            },
+          ],
+          usage: { inputTokens: 120, outputTokens: 25, totalTokens: 145, cachedInputTokens: 60 },
+        };
+      }
+      // Only echo the required token when the compaction summary (which carries
+      // it) actually survived into the live request. Otherwise drop it, so this
+      // fixture fails if compaction silently loses the user's constraint.
+      const liveContext = JSON.stringify({
+        system: req.system ?? "",
+        messages: req.messages ?? [],
+      });
+      const tokenSurvived =
+        summaryCalls > 0 && (token === undefined || liveContext.includes(token));
+      const text =
+        token === undefined || tokenSurvived
+          ? current.final
+          : current.final.split(token).join("");
+      onDelta(text);
+      return {
+        text,
+        toolCalls: [],
+        usage: { inputTokens: 150, outputTokens: 20, totalTokens: 170, cachedInputTokens: 90 },
+      };
+    },
+  };
+}
+
 function createMockLlm(script) {
   let step = 0;
   return {
@@ -2026,16 +2087,27 @@ async function runSingleSuitePass({
       const taskMaxSteps = opts.maxStepsExplicit
         ? opts.maxSteps
         : (task.maxSteps ?? opts.maxSteps);
-      const taskSettings =
+      const baseTaskSettings =
         taskMaxSteps === baseSettings.max_steps
           ? baseSettings
           : { ...baseSettings, max_steps: taskMaxSteps };
+      const taskSettings =
+        task.settingsOverride === undefined
+          ? baseTaskSettings
+          : { ...baseTaskSettings, ...task.settingsOverride };
       const llmClient = opts.mock
         ? task.adaptiveMock
           ? createAdaptiveLargeFileMock()
-          : createMockLlm(task.mockScript)
+          : task.compactionAwareMock
+            ? createCompactionAwareMock(
+                task.mockScript,
+                task.compactionSummary,
+                task.compactionToken,
+              )
+            : createMockLlm(task.mockScript)
         : createAiSdkLlmClient(taskSettings);
 
+      const abortController = new AbortController();
       const loopResult = await runAgentLoop({
         session,
         settings: taskSettings,
@@ -2045,11 +2117,30 @@ async function runSingleSuitePass({
         contextManager: new ContextManager(),
         logger: noopLogger,
         adaptiveMetrics: taskMetricsWriter,
+        ...(opts.mock && task.subagentReport !== undefined
+          ? {
+              spawnSubagent: async () => ({ ok: true, output: task.subagentReport }),
+            }
+          : !opts.mock
+            ? {
+                spawnSubagent: (req) =>
+                  runSubagent(
+                    {
+                      rootDir: dir,
+                      settings: taskSettings,
+                      llmClient,
+                      logger: noopLogger,
+                      abortSignal: abortController.signal,
+                    },
+                    req,
+                  ),
+              }
+            : {}),
         ...(opts.maxToolChars !== undefined
           ? { maxToolOutputCharsOverride: opts.maxToolChars }
           : {}),
         ...(opts.editFormat !== "all" ? { editFormat: opts.editFormat } : {}),
-        abortSignal: new AbortController().signal,
+        abortSignal: abortController.signal,
         enableModelAdaptation: !opts.mock || opts.provider !== undefined || opts.model !== undefined,
         // Benchmark runs inside isolated throwaway temp dirs.
         requestBashApproval: async () => ({ approved: true }),
@@ -2146,9 +2237,13 @@ async function runBenchmark() {
   const suiteTasks =
     opts.suite === "long"
       ? LONG_HORIZON_TASKS
-      : opts.suite === "all"
-        ? [...TASKS, ...LONG_HORIZON_TASKS]
-        : TASKS;
+      : opts.suite === "hard-dev"
+        ? HARD_DEV_TASKS
+        : opts.suite === "hard-eval"
+          ? HARD_EVAL_TASKS
+          : opts.suite === "all"
+            ? [...TASKS, ...LONG_HORIZON_TASKS]
+            : TASKS;
 
   const activeTasks =
     opts.mock && opts.mockScenario === "deepseek-indent"
