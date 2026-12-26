@@ -2070,7 +2070,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       sourceSync = { mode: "no_changes", synced: [], conflicts: [] };
     } else {
       try {
-        const syncResult = sync.accept(affectedPaths);
+        const syncResult = sync.accept(affectedPaths, {
+          allowExecutionRisk: false,
+        });
         sourceSync = {
           mode: syncResult.conflicts.length > 0 ? "conflict" : "synced",
           synced: syncResult.changed,

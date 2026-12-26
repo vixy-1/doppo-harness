@@ -491,6 +491,171 @@ export function copyTree(
 
 export type ChangeStatus = "added" | "modified" | "deleted";
 
+export type ExecutionRiskCategory =
+  | "package_manifest"
+  | "lockfile"
+  | "package_manager_config"
+  | "ci_workflow"
+  | "shell_script"
+  | "git_hook_or_config"
+  | "editor_or_build_task";
+
+export interface ExecutionRisk {
+  category: ExecutionRiskCategory;
+  reason: string;
+}
+
+const PACKAGE_MANIFEST_NAMES = new Set([
+  "package.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "cargo.toml",
+  "go.mod",
+  "gemfile",
+  "composer.json",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "cmakelists.txt",
+  "meson.build",
+]);
+
+const LOCKFILE_NAMES = new Set([
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "poetry.lock",
+  "uv.lock",
+  "pipfile.lock",
+  "cargo.lock",
+  "composer.lock",
+  "gemfile.lock",
+]);
+
+const PKG_MANAGER_CONFIG_NAMES = new Set([
+  ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
+  ".yarnrc.yaml",
+  ".pnpmfile.cjs",
+  "pnpm-workspace.yaml",
+  ".pypirc",
+  "pip.conf",
+  ".pip.conf",
+  ".envrc",
+]);
+
+const SHELL_SCRIPT_EXTS = new Set([
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ksh",
+  ".csh",
+  ".fish",
+  ".ps1",
+  ".psm1",
+  ".psd1",
+  ".bat",
+  ".cmd",
+  ".vbs",
+  ".wsf",
+]);
+
+const BUILD_SCRIPT_NAMES = new Set([
+  "makefile",
+  "gnumakefile",
+  "justfile",
+  "taskfile.yml",
+  "taskfile.yaml",
+]);
+
+/**
+ * Classifies whether a staged relative path carries host execution risk when
+ * copied into Source (lifecycle scripts, lockfiles, package-manager registries,
+ * CI workflows, shell/PowerShell scripts, git hooks, or IDE task runners).
+ */
+export function classifyExecutionRisk(relPosixPath: string): ExecutionRisk | null {
+  const normalized = relPosixPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const lower = normalized.toLowerCase();
+  const base = path.posix.basename(lower);
+  const ext = path.posix.extname(base);
+
+  if (PACKAGE_MANIFEST_NAMES.has(base)) {
+    return {
+      category: "package_manifest",
+      reason: `Package manifest (${base}) can define install/build lifecycle hooks`,
+    };
+  }
+  if (LOCKFILE_NAMES.has(base)) {
+    return {
+      category: "lockfile",
+      reason: `Dependency lockfile (${base}) controls resolved package integrity and sources`,
+    };
+  }
+  if (
+    PKG_MANAGER_CONFIG_NAMES.has(base) ||
+    lower === ".cargo/config" ||
+    lower === ".cargo/config.toml" ||
+    lower.endsWith("/.cargo/config") ||
+    lower.endsWith("/.cargo/config.toml")
+  ) {
+    return {
+      category: "package_manager_config",
+      reason: `Package manager or environment config (${base}) can redirect registries or run hooks`,
+    };
+  }
+  if (
+    lower.startsWith(".github/workflows/") ||
+    lower.startsWith(".github/actions/") ||
+    lower.startsWith(".circleci/") ||
+    lower === ".gitlab-ci.yml" ||
+    base === "jenkinsfile" ||
+    base === "dockerfile" ||
+    base.startsWith("dockerfile.") ||
+    base === "docker-compose.yml" ||
+    base === "docker-compose.yaml" ||
+    base === "compose.yml" ||
+    base === "compose.yaml"
+  ) {
+    return {
+      category: "ci_workflow",
+      reason: `CI/container workflow definition (${normalized}) executes commands in automation`,
+    };
+  }
+  if (
+    lower.startsWith(".husky/") ||
+    lower.startsWith(".githooks/") ||
+    lower.includes("/.husky/") ||
+    lower.includes("/.githooks/")
+  ) {
+    return {
+      category: "git_hook_or_config",
+      reason: `Git hook script (${normalized}) runs automatically on git operations`,
+    };
+  }
+  if (
+    lower === ".vscode/tasks.json" ||
+    lower === ".vscode/launch.json" ||
+    lower === ".vscode/settings.json"
+  ) {
+    return {
+      category: "editor_or_build_task",
+      reason: `Editor task/workspace configuration (${normalized}) can trigger host commands`,
+    };
+  }
+  if (SHELL_SCRIPT_EXTS.has(ext) || BUILD_SCRIPT_NAMES.has(base)) {
+    return {
+      category: "shell_script",
+      reason: `Executable shell or build script (${base}) runs host commands directly`,
+    };
+  }
+  return null;
+}
+
 export interface PendingChange {
   /** POSIX path relative to the project root. */
   path: string;
@@ -500,6 +665,17 @@ export interface PendingChange {
   binary: boolean;
   /** Unified diff (source → staging), or null for binary/oversized files. */
   diff: string | null;
+  /** Present when copying this file to Source introduces host execution risk. */
+  executionRisk?: ExecutionRisk;
+}
+
+export interface AcceptChangesOptions {
+  /**
+   * Controls whether host execution-risk files may be accepted.
+   * Defaults to `false` when `paths` is omitted (bulk / auto-apply) and
+   * `true` when explicit per-file `paths` are provided by user approval.
+   */
+  allowExecutionRisk?: boolean;
 }
 
 export interface SyncConflict {
@@ -833,7 +1009,15 @@ export class WorkspaceSync {
         diff = binary ? null : createUnifiedDiff(oldSide.text, newSide.text, rel);
       }
 
-      changes.push({ path: rel, status, conflict, binary, diff: diff || null });
+      const executionRisk = classifyExecutionRisk(rel);
+      changes.push({
+        path: rel,
+        status,
+        conflict,
+        binary,
+        diff: diff || null,
+        ...(executionRisk ? { executionRisk } : {}),
+      });
     }
     return changes;
   }
@@ -870,9 +1054,12 @@ export class WorkspaceSync {
   /**
    * Applies selected pending changes from staging to Source. Refuses files whose
    * Source content changed since the baseline (external edits) and reports them
-   * as conflicts instead of overwriting.
+   * as conflicts instead of overwriting. Bulk/auto-apply (`paths === undefined`)
+   * also holds back host execution-risk files unless `allowExecutionRisk: true`
+   * is explicitly supplied.
    */
-  accept(paths?: readonly string[]): SyncResult {
+  accept(paths?: readonly string[], options?: AcceptChangesOptions): SyncResult {
+    const allowExecutionRisk = options?.allowExecutionRisk ?? (paths !== undefined);
     const changed: string[] = [];
     const conflicts: SyncConflict[] = [];
     // Safety: with the staging copy gone, every Source file looks "deleted".
@@ -927,6 +1114,13 @@ export class WorkspaceSync {
       ...selected.filter((c) => c.status !== "deleted"),
     ];
     for (const change of ordered) {
+      if (!allowExecutionRisk && change.executionRisk) {
+        conflicts.push({
+          path: change.path,
+          reason: `execution-risk file held back from auto/bulk apply (${change.executionRisk.category}: ${change.executionRisk.reason})`,
+        });
+        continue;
+      }
       if (change.conflict) {
         conflicts.push({
           path: change.path,
