@@ -107,18 +107,11 @@ const VERIFICATION_HELPER_BINS = new Set<string>([
   "uniq",
   "tee",
   "date",
-  "time",
   "stat",
   "du",
   "df",
   "sha256sum",
   "md5sum",
-  "env",
-  "export",
-  "set",
-  "cp",
-  "mv",
-  "rm",
 ]);
 
 function splitCommandSegments(
@@ -177,20 +170,100 @@ function splitCommandSegments(
   return { segments, unclosedQuote: inQuote !== null };
 }
 
-function extractSegmentBinary(segment: string): string | null {
+function tokenizeSegment(
+  segment: string,
+): { tokens: string[]; unclosedQuote: boolean } {
   const tokens: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(segment)) !== null) {
-    tokens.push(match[1] ?? match[2] ?? match[3] ?? "");
+  let current = "";
+  let inToken = false;
+  let inQuote: "'" | '"' | null = null;
+
+  const flush = () => {
+    if (inToken) {
+      tokens.push(current);
+      current = "";
+      inToken = false;
+    }
+  };
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (inQuote !== null) {
+      if (inQuote === '"' && ch === "\\" && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      inToken = true;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    current += ch;
+    inToken = true;
   }
-  for (const rawTok of tokens) {
-    if (!rawTok) continue;
-    // Skip leading POSIX env assignments like `NODE_ENV=test` or `CI=1`.
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTok)) continue;
-    // Skip `env` prefix and keep inspecting the actual executable if present.
-    if (rawTok === "env") continue;
-    return path.posix.basename(rawTok.replace(/\\/g, "/")).toLowerCase();
+  flush();
+  return { tokens, unclosedQuote: inQuote !== null };
+}
+
+function extractSegmentBinary(segment: string): string | null {
+  const { tokens, unclosedQuote } = tokenizeSegment(segment);
+  if (unclosedQuote) return null;
+
+  let i = 0;
+  while (i < tokens.length) {
+    const rawTok = tokens[i]!;
+    if (!rawTok) {
+      i += 1;
+      continue;
+    }
+    // Skip leading POSIX env assignments like `NODE_ENV=test` or `A="x tsc "`.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTok)) {
+      i += 1;
+      continue;
+    }
+    const base = path.posix.basename(rawTok.replace(/\\/g, "/")).toLowerCase();
+    // Unwrap `env` and `time` (including path-qualified `/usr/bin/env`, `/usr/bin/time`)
+    // so they cannot mask an arbitrary trailing interpreter. Fail closed on flags
+    // whose argument structure could hide the real executable.
+    if (base === "env" || base === "time") {
+      i += 1;
+      while (i < tokens.length) {
+        const next = tokens[i]!;
+        if (next === "--") {
+          i += 1;
+          break;
+        }
+        if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+          i += 1;
+          continue;
+        }
+        if (next.startsWith("-")) {
+          // Reject wrapper flags (e.g. `env -S`, `time -o file`) fail-closed.
+          return null;
+        }
+        break;
+      }
+      continue;
+    }
+    return base;
   }
   return null;
 }
