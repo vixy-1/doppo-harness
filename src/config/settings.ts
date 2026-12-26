@@ -27,7 +27,7 @@ export const DEFAULT_PROMPT = [
   "",
   "## 探索バジェット",
   "- コードレビューや調査では、テストファイルを全件1つずつ網羅読み込みするような過剰探索をしない。",
-  "- repo_overview と並列 read_file でコア実装を把握し、6〜10ターン以内に結論・レポートへ移行する。",
+  "- repo_overview と並列 read_file でコア実装を把握し、根拠が揃ったら結論・レポートへ移行する。",
   "- ファイル一覧・文字列探索は bash の find/grep ではなく repo_overview / find_files / grep_search を優先する。",
   "",
   "## 進捗ナレーション",

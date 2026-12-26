@@ -85,7 +85,7 @@ function buildDynamicBasePrompt(
       `- Read-before-edit: ${editRule}`,
       "- 失敗時の切り替え: ビルド・テスト・編集が失敗したら、同じコマンドや同じパッチを盲目的に繰り返さない。エラー出力から原因仮説を立てて切り分け、別アプローチへ切り替える。",
       "- 安全と確認: 破壊的な操作（広範囲削除・外部公開・履歴改変等）や、実装結果が大きく変わる曖昧な要件は推測で突っ走らず簡潔に確認する。",
-      `- 探索バジェット: ファイル一覧や文字列検索に bash の find/grep を使わず、repo_overview / ${hasOutline ? "file_outline / " : ""}find_files / grep_search を優先する。テスト全件を1つずつ網羅読み込みせず、6〜10ターン以内に編集・結論へ進む。`,
+      `- 探索バジェット: ファイル一覧や文字列検索に bash の find/grep を使わず、repo_overview / ${hasOutline ? "file_outline / " : ""}find_files / grep_search を優先する。テスト全件を1つずつ網羅読み込みせず、根拠が揃ったら編集・結論へ進む。`,
       "</rules>",
     ].join("\n"),
     [
