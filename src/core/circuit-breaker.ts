@@ -1,3 +1,5 @@
+import path from "node:path";
+
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sortValue);
@@ -69,13 +71,12 @@ const EDIT_TARGET_TOOLS = new Set<string>([
 ]);
 
 function normalizeTargetPath(raw: string): string | null {
-  const normalized = raw
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^(?:\.\/)+/, "")
-    .replace(/\/{2,}/g, "/")
-    .replace(/\/+$/, "");
-  return normalized.length > 0 ? normalized : null;
+  const slashNormalized = raw.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  if (slashNormalized.length === 0) return null;
+  const posixNormalized = path.posix.normalize(slashNormalized);
+  const cleaned = posixNormalized.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  if (cleaned.length === 0 || cleaned === ".") return null;
+  return cleaned;
 }
 
 function parseArgsObject(args: unknown): Record<string, unknown> | null {
@@ -103,29 +104,32 @@ function extractEditTargetKey(toolName: string, args: unknown): string | null {
   const obj = parseArgsObject(args);
   if (!obj) return null;
 
-  if (toolName === "apply_patch") {
-    if (typeof obj.patch !== "string") return null;
-    const paths = new Set<string>();
-    for (const line of obj.patch.split(/\r?\n/)) {
-      const patchMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/.exec(line);
-      if (patchMatch?.[1]) {
-        const normalized = normalizeTargetPath(patchMatch[1]);
-        if (normalized) paths.add(normalized);
-        continue;
+  const paths = new Set<string>();
+  const topLevelPath =
+    typeof obj.path === "string" ? normalizeTargetPath(obj.path) : null;
+
+  if (Array.isArray(obj.edits)) {
+    for (const entry of obj.edits) {
+      if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+        const entryPath = (entry as Record<string, unknown>).path;
+        if (typeof entryPath === "string") {
+          const normalized = normalizeTargetPath(entryPath);
+          if (normalized) paths.add(normalized);
+          continue;
+        }
       }
-      const unifiedMatch = /^\+\+\+\s+(?:b\/)?(.+)$/.exec(line);
-      if (unifiedMatch?.[1] && unifiedMatch[1].trim() !== "/dev/null") {
-        const normalized = normalizeTargetPath(unifiedMatch[1]);
-        if (normalized) paths.add(normalized);
+      if (topLevelPath) {
+        paths.add(topLevelPath);
       }
     }
-    if (paths.size === 0) return null;
-    return `edit_target::${[...paths].sort().join(",")}`;
   }
 
-  if (typeof obj.path !== "string") return null;
-  const normalized = normalizeTargetPath(obj.path);
-  return normalized ? `edit_target::${normalized}` : null;
+  if (paths.size === 0 && topLevelPath) {
+    paths.add(topLevelPath);
+  }
+
+  if (paths.size === 0) return null;
+  return `edit_target::${[...paths].sort().join(",")}`;
 }
 
 /**
@@ -134,9 +138,10 @@ function extractEditTargetKey(toolName: string, args: unknown): string | null {
  * search text / line numbers drift or read-only inspection calls interleave.
  */
 export class CircuitBreaker {
-  private lastKey: string | null = null;
-  private lastToolName: string | null = null;
-  private consecutiveCount = 0;
+  private lastProgressKey: string | null = null;
+  private progressCount = 0;
+  private lastNonProgressKey: string | null = null;
+  private nonProgressCount = 0;
   private lastTargetKey: string | null = null;
   private targetConsecutiveCount = 0;
 
@@ -148,7 +153,15 @@ export class CircuitBreaker {
 
   check(toolName: string, args: unknown): CircuitCheckResult {
     const exactKey = this.buildKey(toolName, args);
-    const exactCount = this.lastKey === exactKey ? this.consecutiveCount : 0;
+    const isNonProgress = NON_PROGRESS_TOOLS.has(toolName);
+    const exactCount = isNonProgress
+      ? this.lastNonProgressKey === exactKey
+        ? this.nonProgressCount
+        : 0
+      : this.lastProgressKey === exactKey
+        ? this.progressCount
+        : 0;
+
     const targetKey = extractEditTargetKey(toolName, args);
     const targetCount =
       targetKey !== null && this.lastTargetKey === targetKey
@@ -170,53 +183,65 @@ export class CircuitBreaker {
 
   /**
    * Resets failure streaks on genuine workspace/execution progress.
-   * Read-only / session-metadata tool successes only clear failures from other
-   * non-progress tools, preventing `[read_file(ok) -> edit_file(fail)]` or
-   * `[bash(fail) -> read_file(ok)]` loops from resetting the breaker.
+   * Read-only / session-metadata tool successes only clear non-progress
+   * failure streaks, preventing `[read_file(ok) -> edit_file(fail)]` or
+   * `[bash(fail) -> read_file(ok)]` loops from resetting active mutating
+   * or execution failure streaks.
    */
   recordSuccess(toolName: string, _args: unknown): void {
+    this.nonProgressCount = 0;
+    this.lastNonProgressKey = null;
     if (NON_PROGRESS_TOOLS.has(toolName)) {
-      if (this.lastToolName !== null && NON_PROGRESS_TOOLS.has(this.lastToolName)) {
-        this.consecutiveCount = 0;
-        this.lastKey = null;
-        this.lastToolName = null;
-      }
       return;
     }
-    this.consecutiveCount = 0;
-    this.lastKey = null;
-    this.lastToolName = null;
+    this.progressCount = 0;
+    this.lastProgressKey = null;
     this.targetConsecutiveCount = 0;
     this.lastTargetKey = null;
   }
 
   /** Current internal state, so callers can mirror it exactly in the UI. */
   getState(): { tripped: boolean; count: number; key: string | null } {
-    if (
-      this.lastTargetKey !== null &&
-      this.targetConsecutiveCount > this.consecutiveCount
-    ) {
-      return {
-        tripped: this.targetConsecutiveCount >= this.maxConsecutiveErrors,
-        count: this.targetConsecutiveCount,
-        key: this.lastTargetKey,
-      };
+    const candidates: Array<{ count: number; key: string | null }> = [
+      { count: this.targetConsecutiveCount, key: this.lastTargetKey },
+      { count: this.progressCount, key: this.lastProgressKey },
+      { count: this.nonProgressCount, key: this.lastNonProgressKey },
+    ];
+    let best = { count: 0, key: null as string | null };
+    for (const c of candidates) {
+      if (c.key !== null && c.count > best.count) {
+        best = c;
+      }
     }
     return {
-      tripped: this.consecutiveCount >= this.maxConsecutiveErrors,
-      count: this.consecutiveCount,
-      key: this.lastKey,
+      tripped: best.count >= this.maxConsecutiveErrors,
+      count: best.count,
+      key: best.key,
     };
   }
 
   recordError(toolName: string, args: unknown): CircuitCheckResult {
     const exactKey = this.buildKey(toolName, args);
-    if (this.lastKey === exactKey) {
-      this.consecutiveCount += 1;
+
+    if (NON_PROGRESS_TOOLS.has(toolName)) {
+      if (this.lastNonProgressKey === exactKey) {
+        this.nonProgressCount += 1;
+      } else {
+        this.lastNonProgressKey = exactKey;
+        this.nonProgressCount = 1;
+      }
+      return {
+        tripped: this.nonProgressCount >= this.maxConsecutiveErrors,
+        count: this.nonProgressCount,
+        key: exactKey,
+      };
+    }
+
+    if (this.lastProgressKey === exactKey) {
+      this.progressCount += 1;
     } else {
-      this.lastKey = exactKey;
-      this.lastToolName = toolName;
-      this.consecutiveCount = 1;
+      this.lastProgressKey = exactKey;
+      this.progressCount = 1;
     }
 
     const targetKey = extractEditTargetKey(toolName, args);
@@ -227,14 +252,14 @@ export class CircuitBreaker {
         this.lastTargetKey = targetKey;
         this.targetConsecutiveCount = 1;
       }
-    } else if (!NON_PROGRESS_TOOLS.has(toolName)) {
+    } else if (toolName !== "parse_error") {
       this.lastTargetKey = null;
       this.targetConsecutiveCount = 0;
     }
 
     if (
       targetKey !== null &&
-      this.targetConsecutiveCount > this.consecutiveCount
+      this.targetConsecutiveCount > this.progressCount
     ) {
       return {
         tripped: this.targetConsecutiveCount >= this.maxConsecutiveErrors,
@@ -243,16 +268,17 @@ export class CircuitBreaker {
       };
     }
     return {
-      tripped: this.consecutiveCount >= this.maxConsecutiveErrors,
-      count: this.consecutiveCount,
+      tripped: this.progressCount >= this.maxConsecutiveErrors,
+      count: this.progressCount,
       key: exactKey,
     };
   }
 
   reset(): void {
-    this.lastKey = null;
-    this.lastToolName = null;
-    this.consecutiveCount = 0;
+    this.lastProgressKey = null;
+    this.progressCount = 0;
+    this.lastNonProgressKey = null;
+    this.nonProgressCount = 0;
     this.lastTargetKey = null;
     this.targetConsecutiveCount = 0;
   }

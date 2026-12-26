@@ -123,17 +123,17 @@ export function lastRealUserText(messages: readonly Msg[]): string | null {
  * or negated statements ("No jobs are in progress").
  */
 const PENDING_WORK_STATEMENT =
-  /(?:追加|さらに|まだ|引き続き|今後)[^\n。]*(?:が必要(?:です|になります)?|残っています)[。．!！]?$|(?:作業|タスク|修正|実装|検証|確認|テスト)(?:が残っています|は未完了です|確認中です|調査中です|作業中です|実装中です|修正中です|検証中です|実行中です)[。．!！]?$|^(?:確認中|調査中|作業中|実装中|修正中|検証中|実行中)です[。．!！]?$|\b(?:still need(?:s)? to(?:\s+[^\n.!?]+)?|needs? (?:more|additional) (?:tests?|work|changes?|investigation))\b[.!]?$/i;
+  /(?:追加|さらに|まだ|引き続き)[^\n。]*(?:が必要(?:です|になります)?|残っています)[。．!！]?$|(?:作業|タスク|修正|実装|検証|確認|テスト)(?:が残っています|は未完了です|(?:を)?(?:確認|調査|作業|実装|修正|検証|実行)中です)[。．!！]?$|^(?:現在[、,\s]*)?(?:確認中|調査中|作業中|実装中|修正中|検証中|実行中)です[。．!！]?$|(?:(?:\b(?:i|we)\s+still\s+need\s+to|\bstill\s+needs\s+to)(?:\s+[^\n.!?]+)?|\b(?:i|we|this\b[^\n.!?]*|it)\s+needs?\s+(?:more|additional)\s+(?:tests?|work|changes?|investigation)(?:\s+[^\n.!?]+)?)[.!]?$/i;
 
 const NEGATED_PENDING_PATTERN =
-  /\b(?:don't|do not|doesn't|does not|no longer|never)\b/i;
+  /\b(?:don't|do not|doesn't|does not|won't|will not|no longer|no need|never)\b|不要(?:です|になります)?[。．!！]?$/i;
 
 function stripMarkdownEdge(sentence: string): string {
   return sentence
     .trim()
-    .replace(/^(?:[-*•>]\s+)+/, "")
-    .replace(/^[`*_]+/, "")
-    .replace(/[`*_]+$/, "")
+    .replace(/^(?:(?:[-*•>]|\d+[.)])\s+)+/, "")
+    .replace(/^[`*_（(「『]+/, "")
+    .replace(/[`*_）)」』]+$/, "")
     .trim();
 }
 
@@ -163,7 +163,7 @@ function trailingSentence(text: string): string {
   const sentences = lastLine
     .split(/[。．！？]+|(?<=[.!?])\s+/)
     .map((sentence) => sentence.trim())
-    .filter((sentence) => sentence.length > 0);
+    .filter((sentence) => stripMarkdownEdge(sentence).length > 0);
   return sentences[sentences.length - 1] ?? lastLine;
 }
 
