@@ -123,7 +123,28 @@ export function lastRealUserText(messages: readonly Msg[]): string | null {
  * or negated statements ("No jobs are in progress").
  */
 const PENDING_WORK_STATEMENT =
-  /(?:追加|さらに|まだ|引き続き|今後)[^\n。]*(?:が必要(?:です|になります)?|残っています)[。．!！]?$|(?:作業|タスク|修正|実装|検証|確認|テスト)(?:が残っています|は未完了です|確認中です|調査中です|作業中です|実装中です|修正中です|検証中です|実行中です)[。．!！]?$|^(?:確認中|調査中|作業中|実装中|修正中|検証中|実行中)です[。．!！]?$|\b(?:still need(?:s)? to|needs? (?:more|additional) (?:tests?|work|changes?|investigation))\b[.!]?$/i;
+  /(?:追加|さらに|まだ|引き続き|今後)[^\n。]*(?:が必要(?:です|になります)?|残っています)[。．!！]?$|(?:作業|タスク|修正|実装|検証|確認|テスト)(?:が残っています|は未完了です|確認中です|調査中です|作業中です|実装中です|修正中です|検証中です|実行中です)[。．!！]?$|^(?:確認中|調査中|作業中|実装中|修正中|検証中|実行中)です[。．!！]?$|\b(?:still need(?:s)? to(?:\s+[^\n.!?]+)?|needs? (?:more|additional) (?:tests?|work|changes?|investigation))\b[.!]?$/i;
+
+const NEGATED_PENDING_PATTERN =
+  /\b(?:don't|do not|doesn't|does not|no longer|never)\b/i;
+
+function stripMarkdownEdge(sentence: string): string {
+  return sentence
+    .trim()
+    .replace(/^(?:[-*•>]\s+)+/, "")
+    .replace(/^[`*_]+/, "")
+    .replace(/[`*_]+$/, "")
+    .trim();
+}
+
+function hasPendingWorkStatement(sentence: string): boolean {
+  const cleaned = stripMarkdownEdge(sentence);
+  if (!cleaned) return false;
+  if (REPORTING_OR_CLOSING_ENDING.test(cleaned)) return false;
+  if (CONDITIONAL_AWAITING_USER_PATTERN.test(cleaned)) return false;
+  if (NEGATED_PENDING_PATTERN.test(cleaned)) return false;
+  return PENDING_WORK_STATEMENT.test(cleaned);
+}
 
 const ENGLISH_COMPLETE_STATEMENT =
   /^(?:the )?(?:dry run|run|review|inspection|check|verification|test|build|work|task|setup|analysis)(?: is)? complete\.?$/i;
@@ -162,6 +183,7 @@ export function isConclusiveAnswer(text: string): boolean {
   if (!trimmed) return false;
   const lastSentence = trailingSentence(trimmed);
   if (looksLikeIntent(lastSentence)) return false;
+  if (hasPendingWorkStatement(lastSentence)) return false;
   if (ENGLISH_COMPLETE_STATEMENT.test(lastSentence)) return true;
   if (trimmed.length >= 120) return true;
   if (/(^|\n)#{1,6}\s/.test(trimmed)) return true;
@@ -230,7 +252,7 @@ export function isEmptyTurn(
   if (isConclusiveAnswer(trimmed)) return false;
   if (CHAT_COMPLETE_PATTERN.test(trimmed)) return false;
   if (hasPriorWork) {
-    return PENDING_WORK_STATEMENT.test(trailingSentence(trimmed));
+    return hasPendingWorkStatement(trailingSentence(trimmed));
   }
   // No tool ran yet: a punctuated short statement (or closing quote/paren/fence)
   // is a real answer; a bare fragment ("うーん", "ふむ", "確認") is not.
