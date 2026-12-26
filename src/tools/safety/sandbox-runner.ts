@@ -5,17 +5,223 @@ import { computeProjectId, STAGING_MARKER } from "../../core/workspace-sync.js";
 import { isWithinRoot } from "./path-utils.js";
 
 /**
- * Default per-command OS resource limits enforced via systemd user scopes
- * (cgroup v2 `pids.max` + `memory.max`) around Linux bubblewrap sandboxes.
+ * Per-command OS resource limit profiles enforced via systemd user scopes
+ * (cgroup v2 `pids.max` + `memory.max` + `memory.swap.max`) around Linux
+ * bubblewrap sandboxes.
+ *
+ * Security isolation is anchored on filesystem (mount ns, RO `.git` /
+ * `.doppo-staging` / verified `node_modules`, private `/tmp`) and network
+ * (`--unshare-net` default-deny) identically across all profiles. Only the
+ * cgroup resource ceilings differ so legitimate build/typecheck/test/archive
+ * commands can complete while unbounded ad-hoc fanout remains strictly bounded.
  */
-export const DEFAULT_SANDBOX_TASKS_MAX = 256;
-export const DEFAULT_SANDBOX_MEMORY_MAX = "256M";
-export const DEFAULT_SANDBOX_MEMORY_SWAP_MAX = "0";
+export type SandboxResourceProfile = "default" | "verification";
 
 export interface SandboxResourceLimits {
   tasksMax?: number;
   memoryMax?: string;
   memorySwapMax?: string;
+}
+
+export const DEFAULT_SANDBOX_TASKS_MAX = 256;
+export const DEFAULT_SANDBOX_MEMORY_MAX = "256M";
+export const DEFAULT_SANDBOX_MEMORY_SWAP_MAX = "0";
+
+export const VERIFICATION_SANDBOX_TASKS_MAX = 512;
+export const VERIFICATION_SANDBOX_MEMORY_MAX = "2G";
+export const VERIFICATION_SANDBOX_MEMORY_SWAP_MAX = "0";
+
+export const SANDBOX_RESOURCE_PROFILES: Readonly<
+  Record<SandboxResourceProfile, Readonly<Required<SandboxResourceLimits>>>
+> = Object.freeze({
+  default: Object.freeze({
+    tasksMax: DEFAULT_SANDBOX_TASKS_MAX,
+    memoryMax: DEFAULT_SANDBOX_MEMORY_MAX,
+    memorySwapMax: DEFAULT_SANDBOX_MEMORY_SWAP_MAX,
+  }),
+  verification: Object.freeze({
+    tasksMax: VERIFICATION_SANDBOX_TASKS_MAX,
+    memoryMax: VERIFICATION_SANDBOX_MEMORY_MAX,
+    memorySwapMax: VERIFICATION_SANDBOX_MEMORY_SWAP_MAX,
+  }),
+});
+
+const VERIFICATION_TOOLCHAIN_BINS = new Set<string>([
+  "npm",
+  "npx",
+  "pnpm",
+  "yarn",
+  "bun",
+  "tsc",
+  "vitest",
+  "jest",
+  "mocha",
+  "ava",
+  "tap",
+  "tsx",
+  "ts-node",
+  "vite",
+  "esbuild",
+  "rollup",
+  "webpack",
+  "biome",
+  "eslint",
+  "prettier",
+  "cargo",
+  "rustc",
+  "go",
+  "pytest",
+  "make",
+  "cmake",
+  "ninja",
+  "ctest",
+  "gradle",
+  "mvn",
+  "dotnet",
+  "tar",
+  "gzip",
+  "gunzip",
+  "bzip2",
+  "xz",
+  "zstd",
+  "zip",
+  "unzip",
+]);
+
+const VERIFICATION_HELPER_BINS = new Set<string>([
+  "cd",
+  "ls",
+  "echo",
+  "printf",
+  "pwd",
+  "mkdir",
+  "test",
+  "[",
+  "true",
+  "wc",
+  "head",
+  "tail",
+  "cat",
+  "grep",
+  "sort",
+  "uniq",
+  "tee",
+  "date",
+  "time",
+  "stat",
+  "du",
+  "df",
+  "sha256sum",
+  "md5sum",
+  "env",
+  "export",
+  "set",
+  "cp",
+  "mv",
+  "rm",
+]);
+
+function splitCommandSegments(
+  command: string,
+): { segments: string[]; unclosedQuote: boolean } {
+  const segments: string[] = [];
+  let current = "";
+  let inQuote: "'" | '"' | null = null;
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) segments.push(trimmed);
+    current = "";
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (inQuote !== null) {
+      if (inQuote === '"' && ch === "\\" && i + 1 < command.length) {
+        current += ch + command[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      current += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "(" || ch === ")") {
+      flush();
+      continue;
+    }
+    if (
+      (ch === "&" && command[i + 1] === "&") ||
+      (ch === "|" && command[i + 1] === "|")
+    ) {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return { segments, unclosedQuote: inQuote !== null };
+}
+
+function extractSegmentBinary(segment: string): string | null {
+  const tokens: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(segment)) !== null) {
+    tokens.push(match[1] ?? match[2] ?? match[3] ?? "");
+  }
+  for (const rawTok of tokens) {
+    if (!rawTok) continue;
+    // Skip leading POSIX env assignments like `NODE_ENV=test` or `CI=1`.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTok)) continue;
+    // Skip `env` prefix and keep inspecting the actual executable if present.
+    if (rawTok === "env") continue;
+    return path.posix.basename(rawTok.replace(/\\/g, "/")).toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Classifies a shell command into the `"verification"` or `"default"` cgroup
+ * resource profile. Fails closed to `"default"` on unclosed quotes, command
+ * substitution, or any unrecognized/arbitrary interpreter segment so ad-hoc
+ * scripts cannot escalate resource ceilings by chaining onto a toolchain call.
+ */
+export function classifySandboxResourceProfile(
+  command: string,
+): SandboxResourceProfile {
+  if (/\$\(|`/.test(command)) return "default";
+  const { segments, unclosedQuote } = splitCommandSegments(command);
+  if (unclosedQuote || segments.length === 0) return "default";
+
+  let sawVerificationToolchain = false;
+  for (const segment of segments) {
+    const bin = extractSegmentBinary(segment);
+    if (!bin) return "default";
+    if (VERIFICATION_TOOLCHAIN_BINS.has(bin)) {
+      sawVerificationToolchain = true;
+      continue;
+    }
+    if (VERIFICATION_HELPER_BINS.has(bin)) {
+      continue;
+    }
+    return "default";
+  }
+  return sawVerificationToolchain ? "verification" : "default";
 }
 
 export interface SandboxRuntimeInfo {
@@ -431,6 +637,7 @@ export interface ShellSandboxOptions {
   rootDir: string;
   filteredEnv: NodeJS.ProcessEnv;
   networkEgress?: NetworkEgressMode;
+  resourceProfile?: SandboxResourceProfile;
   resourceLimits?: SandboxResourceLimits | false;
   hostEnv?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -568,10 +775,13 @@ export function buildShellSandboxInvocation(
 
   const limits = options.resourceLimits;
   if (limits !== false && runtime.systemdRunPath) {
-    const tasksMax = limits?.tasksMax ?? DEFAULT_SANDBOX_TASKS_MAX;
-    const memoryMax = limits?.memoryMax ?? DEFAULT_SANDBOX_MEMORY_MAX;
+    const profile =
+      options.resourceProfile ?? classifySandboxResourceProfile(options.command);
+    const profileDefaults = SANDBOX_RESOURCE_PROFILES[profile];
+    const tasksMax = limits?.tasksMax ?? profileDefaults.tasksMax;
+    const memoryMax = limits?.memoryMax ?? profileDefaults.memoryMax;
     const memorySwapMax =
-      limits?.memorySwapMax ?? DEFAULT_SANDBOX_MEMORY_SWAP_MAX;
+      limits?.memorySwapMax ?? profileDefaults.memorySwapMax;
     return {
       ok: true,
       command: runtime.systemdRunPath,
