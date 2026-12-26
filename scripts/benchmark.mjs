@@ -58,8 +58,10 @@ function parseArgs(argv) {
     out: undefined,
     compare: undefined,
     maxSteps: 12,
+    maxStepsExplicit: false,
     maxToolChars: undefined,
     mockScenario: "standard",
+    suite: "standard",
     editFormat: "all",
   };
   const VALUE_FLAGS = new Set([
@@ -70,6 +72,7 @@ function parseArgs(argv) {
     "--max-steps",
     "--max-tool-chars",
     "--mock-scenario",
+    "--suite",
     "--edit-format",
     "--runs",
     "--min-runs",
@@ -123,6 +126,11 @@ function parseArgs(argv) {
           );
         }
         opts.mockScenario = value;
+      } else if (a === "--suite") {
+        if (!["standard", "long", "all"].includes(value)) {
+          throw new Error(`--suite must be standard|long|all (got: ${value})`);
+        }
+        opts.suite = value;
       } else if (a === "--edit-format") {
         if (!["all", "edit_file", "edit_range"].includes(value)) {
           throw new Error(
@@ -188,6 +196,7 @@ function parseArgs(argv) {
           throw new Error(`--max-steps must be an integer in 1..100 (got: ${value})`);
         }
         opts.maxSteps = n;
+        opts.maxStepsExplicit = true;
       }
       continue;
     }
@@ -462,6 +471,977 @@ const TASKS = [
         },
       },
       { final: "修正して確認しました。" },
+    ],
+  },
+];
+
+function writeFiles(dir, files) {
+  for (const [relPath, content] of Object.entries(files)) {
+    const abs = path.join(dir, relPath);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, "utf8");
+  }
+}
+
+function buildNoisyLog(runLabel, totalLines, markers) {
+  const lines = [];
+  for (let i = 1; i <= totalLines; i++) {
+    const ts = `2026-12-20T0${Math.floor(i / 60)}:${String(i % 60).padStart(2, "0")}:00.000Z`;
+    if (markers[i]) {
+      lines.push(`${ts} ${markers[i]}`);
+    } else {
+      lines.push(
+        `${ts} INFO [worker-${runLabel}] seq=${i} tenant=t${(i % 7) + 1} job=sync-metrics durationMs=${12 + (i % 40)} status=200 payloadBytes=${256 + (i % 512)}`,
+      );
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+const LONG_HORIZON_TASKS = [
+  {
+    id: "13-long-multi-module-bugfix",
+    maxSteps: 30,
+    prompt:
+      "注文計算モジュール群のテスト（node tests/checkout.test.mjs）が複数のバグで失敗しています。関連モジュールを調査し、すべてのテストが通るように修正して検証してください。",
+    setup(dir) {
+      writeFiles(dir, {
+        "config/rates.mjs": [
+          "export const TAX_RATE = 0.10;",
+          "export const VIP_DISCOUNT_RATE = 0.10;",
+          "export const FREE_SHIPPING_THRESHOLD = 5000;",
+          "export const STANDARD_SHIPPING_FEE = 500;",
+          "",
+        ].join("\n"),
+        "utils/currency.mjs": [
+          "export function floorYen(amount) {",
+          "  return Math.floor(amount);",
+          "}",
+          "export function clampNonNegative(amount) {",
+          "  return amount < 0 ? 0 : amount;",
+          "}",
+          "",
+        ].join("\n"),
+        "services/discount.mjs": [
+          "import { VIP_DISCOUNT_RATE } from '../config/rates.mjs';",
+          "import { floorYen } from '../utils/currency.mjs';",
+          "",
+          "// Spec: apply VIP 10% discount first (floored), then subtract fixed couponAmount, clamped to >= 0.",
+          "export function applyDiscounts(subtotal, options = {}) {",
+          "  const coupon = options.couponAmount ?? 0;",
+          "  let amount = subtotal - coupon;",
+          "  if (options.isVip) {",
+          "    amount = floorYen(amount * (1 - VIP_DISCOUNT_RATE));",
+          "  }",
+          "  return amount;",
+          "}",
+          "",
+        ].join("\n"),
+        "services/tax.mjs": [
+          "import { TAX_RATE } from '../config/rates.mjs';",
+          "",
+          "// Spec: exclude exempt items, apply proportional discount ratio, then Math.floor(taxable * TAX_RATE).",
+          "export function calculateTax(items, discountRatio = 1) {",
+          "  const raw = items.reduce((sum, item) => sum + item.price * item.qty, 0);",
+          "  const taxable = raw * discountRatio;",
+          "  return Math.ceil(taxable * TAX_RATE);",
+          "}",
+          "",
+        ].join("\n"),
+        "services/shipping.mjs": [
+          "import { FREE_SHIPPING_THRESHOLD, STANDARD_SHIPPING_FEE } from '../config/rates.mjs';",
+          "",
+          "// Spec: free shipping when discountedSubtotal >= FREE_SHIPPING_THRESHOLD.",
+          "export function calculateShipping(discountedSubtotal) {",
+          "  return discountedSubtotal > FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_SHIPPING_FEE;",
+          "}",
+          "",
+        ].join("\n"),
+        "services/checkout.mjs": [
+          "import { applyDiscounts } from './discount.mjs';",
+          "import { calculateTax } from './tax.mjs';",
+          "import { calculateShipping } from './shipping.mjs';",
+          "",
+          "export function calculateCheckout(items, options = {}) {",
+          "  const rawSubtotal = items.reduce((sum, item) => sum + item.price * item.qty, 0);",
+          "  const discountedSubtotal = applyDiscounts(rawSubtotal, options);",
+          "  const discountRatio = rawSubtotal > 0 ? discountedSubtotal / rawSubtotal : 0;",
+          "  const tax = calculateTax(items, discountRatio);",
+          "  const shipping = calculateShipping(discountedSubtotal);",
+          "  return {",
+          "    rawSubtotal,",
+          "    discountedSubtotal,",
+          "    tax,",
+          "    shipping,",
+          "    total: discountedSubtotal + tax + shipping,",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "tests/checkout.test.mjs": [
+          "import assert from 'node:assert/strict';",
+          "import { calculateCheckout } from '../services/checkout.mjs';",
+          "",
+          "// 1. Standard order",
+          "assert.deepEqual(",
+          "  calculateCheckout([{ name: 'Book', price: 1500, qty: 2 }]),",
+          "  { rawSubtotal: 3000, discountedSubtotal: 3000, tax: 300, shipping: 500, total: 3800 },",
+          ");",
+          "",
+          "// 2. VIP 10% applied before fixed coupon",
+          "assert.deepEqual(",
+          "  calculateCheckout([{ name: 'Keyboard', price: 10000, qty: 1 }], { isVip: true, couponAmount: 1000 }),",
+          "  { rawSubtotal: 10000, discountedSubtotal: 8000, tax: 800, shipping: 0, total: 8800 },",
+          ");",
+          "",
+          "// 3. Exempt item excluded and tax floored",
+          "assert.deepEqual(",
+          "  calculateCheckout([",
+          "    { name: 'GiftCard', price: 1000, qty: 1, exempt: true },",
+          "    { name: 'Pen', price: 333, qty: 1 },",
+          "  ]),",
+          "  { rawSubtotal: 1333, discountedSubtotal: 1333, tax: 33, shipping: 500, total: 1866 },",
+          ");",
+          "",
+          "// 4. Free shipping boundary exactly 5000",
+          "assert.deepEqual(",
+          "  calculateCheckout([{ name: 'Stand', price: 5000, qty: 1 }]),",
+          "  { rawSubtotal: 5000, discountedSubtotal: 5000, tax: 500, shipping: 0, total: 5500 },",
+          ");",
+          "",
+          "// 5. Coupon exceeding subtotal clamps to 0",
+          "assert.deepEqual(",
+          "  calculateCheckout([{ name: 'Cable', price: 500, qty: 1 }], { couponAmount: 1000 }),",
+          "  { rawSubtotal: 500, discountedSubtotal: 0, tax: 0, shipping: 500, total: 500 },",
+          ");",
+          "",
+          "console.log('ALL_CHECKOUT_TESTS_PASSED');",
+          "",
+        ].join("\n"),
+      });
+    },
+    verify(dir) {
+      try {
+        const out = execFileSync(process.execPath, [path.join(dir, "tests", "checkout.test.mjs")], {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+        return out.includes("ALL_CHECKOUT_TESTS_PASSED");
+      } catch {
+        return false;
+      }
+    },
+    mockScript: [
+      { tool: "read_files", args: { paths: ["services/discount.mjs", "services/tax.mjs", "services/shipping.mjs"] } },
+      {
+        tool: "edit_file",
+        args: {
+          path: "services/discount.mjs",
+          search:
+            "import { floorYen } from '../utils/currency.mjs';\n\n// Spec: apply VIP 10% discount first (floored), then subtract fixed couponAmount, clamped to >= 0.\nexport function applyDiscounts(subtotal, options = {}) {\n  const coupon = options.couponAmount ?? 0;\n  let amount = subtotal - coupon;\n  if (options.isVip) {\n    amount = floorYen(amount * (1 - VIP_DISCOUNT_RATE));\n  }\n  return amount;\n}",
+          replace:
+            "import { clampNonNegative, floorYen } from '../utils/currency.mjs';\n\n// Spec: apply VIP 10% discount first (floored), then subtract fixed couponAmount, clamped to >= 0.\nexport function applyDiscounts(subtotal, options = {}) {\n  const coupon = options.couponAmount ?? 0;\n  let amount = options.isVip ? floorYen(subtotal * (1 - VIP_DISCOUNT_RATE)) : subtotal;\n  return clampNonNegative(amount - coupon);\n}",
+        },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "services/tax.mjs",
+          search:
+            "  const raw = items.reduce((sum, item) => sum + item.price * item.qty, 0);\n  const taxable = raw * discountRatio;\n  return Math.ceil(taxable * TAX_RATE);",
+          replace:
+            "  const raw = items.filter((item) => !item.exempt).reduce((sum, item) => sum + item.price * item.qty, 0);\n  const taxable = raw * discountRatio;\n  return Math.floor(taxable * TAX_RATE);",
+        },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "services/shipping.mjs",
+          search: "return discountedSubtotal > FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_SHIPPING_FEE;",
+          replace: "return discountedSubtotal >= FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_SHIPPING_FEE;",
+        },
+      },
+      { final: "3つのモジュールのバグを修正し、テスト通過を確認しました。" },
+    ],
+  },
+  {
+    id: "14-long-cross-repo-refactor",
+    maxSteps: 30,
+    prompt:
+      "イベントパイプラインを旧形式 emit(name, payload) からエンベロープ形式 emit({ type, payload, traceId, timestamp }) へ移行してください。tests/pipeline.test.mjs が仕様テストです。全モジュールを一貫して更新し、node tests/pipeline.test.mjs が通ることを確認してください。",
+    setup(dir) {
+      writeFiles(dir, {
+        "src/types/event.mjs": [
+          "// TODO: migrate to createEvent({ type, payload, traceId }) returning { type, payload, traceId, timestamp }",
+          "export function createLegacyEvent(name, payload) {",
+          "  return { name, payload };",
+          "}",
+          "",
+        ].join("\n"),
+        "src/bus/emitter.mjs": [
+          "// Spec: emit(event) validates { type, traceId }, supports '*' listeners and opts.traceId filter,",
+          "// and dispatches nested emit() calls in FIFO order after all listeners for the current event finish.",
+          "export function createEventBus() {",
+          "  const listeners = new Map();",
+          "  return {",
+          "    on(name, fn) {",
+          "      const arr = listeners.get(name) ?? [];",
+          "      arr.push(fn);",
+          "      listeners.set(name, arr);",
+          "    },",
+          "    emit(name, payload) {",
+          "      for (const fn of listeners.get(name) ?? []) {",
+          "        fn(payload);",
+          "      }",
+          "    },",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "src/handlers/auth.mjs": [
+          "export function registerAuthHandler(bus, log) {",
+          "  bus.on('order.created', (payload) => {",
+          "    log.push(`auth:${payload.userId}`);",
+          "    bus.emit('auth.verified', { orderId: payload.orderId, userId: payload.userId });",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        "src/handlers/billing.mjs": [
+          "export function registerBillingHandler(bus, log) {",
+          "  bus.on('auth.verified', (payload) => {",
+          "    log.push(`billing:${payload.orderId}`);",
+          "    bus.emit('notify.receipt', { orderId: payload.orderId, status: 'paid' });",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        "src/handlers/notify.mjs": [
+          "export function registerNotifyHandler(bus, log) {",
+          "  bus.on('notify.receipt', (payload) => {",
+          "    log.push(`notify:${payload.orderId}:${payload.status}`);",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        "src/handlers/audit.mjs": [
+          "export function registerAuditHandler(bus, entries) {",
+          "  bus.on('order.created', (payload) => {",
+          "    entries.push({ type: 'order.created', payload });",
+          "  });",
+          "}",
+          "",
+        ].join("\n"),
+        "src/index.mjs": [
+          "import { createEventBus } from './bus/emitter.mjs';",
+          "import { registerAuthHandler } from './handlers/auth.mjs';",
+          "import { registerBillingHandler } from './handlers/billing.mjs';",
+          "import { registerNotifyHandler } from './handlers/notify.mjs';",
+          "import { registerAuditHandler } from './handlers/audit.mjs';",
+          "",
+          "export function setupPipeline() {",
+          "  const bus = createEventBus();",
+          "  const log = [];",
+          "  const audit = [];",
+          "  registerAuthHandler(bus, log);",
+          "  registerBillingHandler(bus, log);",
+          "  registerNotifyHandler(bus, log);",
+          "  registerAuditHandler(bus, audit);",
+          "  return { bus, log, audit };",
+          "}",
+          "",
+          "export function runOrderFlow(bus, order, traceId) {",
+          "  bus.emit('order.created', order);",
+          "}",
+          "",
+        ].join("\n"),
+        "tests/pipeline.test.mjs": [
+          "import assert from 'node:assert/strict';",
+          "import { createEvent } from '../src/types/event.mjs';",
+          "import { setupPipeline, runOrderFlow } from '../src/index.mjs';",
+          "",
+          "// 1. Envelope validation",
+          "const ev = createEvent({ type: 'ping', payload: { ok: true }, traceId: 'tr-1' });",
+          "assert.equal(ev.type, 'ping');",
+          "assert.equal(ev.traceId, 'tr-1');",
+          "assert.equal(typeof ev.timestamp, 'number');",
+          "assert.throws(() => createEvent({ type: '', payload: {}, traceId: 'tr-1' }));",
+          "assert.throws(() => createEvent({ type: 'ping', payload: {}, traceId: '' }));",
+          "",
+          "// 2. End-to-end flow with traceId propagation & wildcard audit",
+          "const { bus, log, audit } = setupPipeline();",
+          "const scoped = [];",
+          "bus.on('*', (e) => scoped.push(e.type), { traceId: 'trace-A' });",
+          "",
+          "runOrderFlow(bus, { orderId: 'ord-1', userId: 'u-1' }, 'trace-A');",
+          "runOrderFlow(bus, { orderId: 'ord-2', userId: 'u-2' }, 'trace-B');",
+          "",
+          "assert.deepEqual(log, [",
+          "  'auth:u-1:trace-A',",
+          "  'billing:ord-1:trace-A',",
+          "  'notify:ord-1:paid:trace-A',",
+          "  'auth:u-2:trace-B',",
+          "  'billing:ord-2:trace-B',",
+          "  'notify:ord-2:paid:trace-B',",
+          "]);",
+          "",
+          "assert.deepEqual(",
+          "  audit.map((a) => `${a.type}@${a.traceId}`),",
+          "  [",
+          "    'order.created@trace-A',",
+          "    'auth.verified@trace-A',",
+          "    'notify.receipt@trace-A',",
+          "    'order.created@trace-B',",
+          "    'auth.verified@trace-B',",
+          "    'notify.receipt@trace-B',",
+          "  ],",
+          ");",
+          "",
+          "assert.deepEqual(scoped, ['order.created', 'auth.verified', 'notify.receipt']);",
+          "",
+          "// 3. Invalid direct emit must throw",
+          "assert.throws(() => bus.emit({ type: 'order.created', payload: {} }));",
+          "",
+          "console.log('PIPELINE_REFACTOR_OK');",
+          "",
+        ].join("\n"),
+      });
+    },
+    verify(dir) {
+      try {
+        const out = execFileSync(process.execPath, [path.join(dir, "tests", "pipeline.test.mjs")], {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+        return out.includes("PIPELINE_REFACTOR_OK");
+      } catch {
+        return false;
+      }
+    },
+    mockScript: [
+      {
+        tool: "read_files",
+        args: {
+          paths: [
+            "src/types/event.mjs",
+            "src/bus/emitter.mjs",
+            "src/handlers/auth.mjs",
+            "src/handlers/billing.mjs",
+            "src/handlers/notify.mjs",
+            "src/handlers/audit.mjs",
+            "src/index.mjs",
+          ],
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/types/event.mjs",
+          content:
+            "export function createEvent({ type, payload, traceId }) {\n  if (typeof type !== 'string' || !type.trim()) throw new Error('type is required');\n  if (typeof traceId !== 'string' || !traceId.trim()) throw new Error('traceId is required');\n  return { type, payload, traceId, timestamp: Date.now() };\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/bus/emitter.mjs",
+          content:
+            "export function createEventBus() {\n  const entries = [];\n  const queue = [];\n  let dispatching = false;\n  return {\n    on(type, fn, opts = {}) {\n      entries.push({ type, fn, traceId: opts.traceId });\n    },\n    emit(event) {\n      if (!event || typeof event.type !== 'string' || !event.type || typeof event.traceId !== 'string' || !event.traceId) {\n        throw new Error('invalid event envelope');\n      }\n      queue.push(event);\n      if (dispatching) return;\n      dispatching = true;\n      try {\n        while (queue.length > 0) {\n          const current = queue.shift();\n          for (const entry of entries) {\n            if (entry.type !== '*' && entry.type !== current.type) continue;\n            if (entry.traceId && entry.traceId !== current.traceId) continue;\n            entry.fn(current);\n          }\n        }\n      } finally {\n        dispatching = false;\n      }\n    },\n  };\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/handlers/auth.mjs",
+          content:
+            "import { createEvent } from '../types/event.mjs';\nexport function registerAuthHandler(bus, log) {\n  bus.on('order.created', (event) => {\n    log.push(`auth:${event.payload.userId}:${event.traceId}`);\n    bus.emit(createEvent({ type: 'auth.verified', payload: { orderId: event.payload.orderId, userId: event.payload.userId }, traceId: event.traceId }));\n  });\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/handlers/billing.mjs",
+          content:
+            "import { createEvent } from '../types/event.mjs';\nexport function registerBillingHandler(bus, log) {\n  bus.on('auth.verified', (event) => {\n    log.push(`billing:${event.payload.orderId}:${event.traceId}`);\n    bus.emit(createEvent({ type: 'notify.receipt', payload: { orderId: event.payload.orderId, status: 'paid' }, traceId: event.traceId }));\n  });\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/handlers/notify.mjs",
+          content:
+            "export function registerNotifyHandler(bus, log) {\n  bus.on('notify.receipt', (event) => {\n    log.push(`notify:${event.payload.orderId}:${event.payload.status}:${event.traceId}`);\n  });\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/handlers/audit.mjs",
+          content:
+            "export function registerAuditHandler(bus, entries) {\n  bus.on('*', (event) => {\n    entries.push({ type: event.type, traceId: event.traceId, payload: event.payload });\n  });\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/index.mjs",
+          content:
+            "import { createEventBus } from './bus/emitter.mjs';\nimport { createEvent } from './types/event.mjs';\nimport { registerAuthHandler } from './handlers/auth.mjs';\nimport { registerBillingHandler } from './handlers/billing.mjs';\nimport { registerNotifyHandler } from './handlers/notify.mjs';\nimport { registerAuditHandler } from './handlers/audit.mjs';\nexport function setupPipeline() {\n  const bus = createEventBus();\n  const log = [];\n  const audit = [];\n  registerAuthHandler(bus, log);\n  registerBillingHandler(bus, log);\n  registerNotifyHandler(bus, log);\n  registerAuditHandler(bus, audit);\n  return { bus, log, audit };\n}\nexport function runOrderFlow(bus, order, traceId) {\n  bus.emit(createEvent({ type: 'order.created', payload: order, traceId }));\n}\n",
+        },
+      },
+      { final: "エンベロープ形式への移行を完了しました。" },
+    ],
+  },
+  {
+    id: "15-long-large-log-root-cause",
+    maxSteps: 30,
+    prompt:
+      "logs/ 配下の本番ログを調査して2つの障害原因とインシデントID（INC-...）を特定し、src/ 配下の該当バグを修正して node tests/runner.test.mjs が通ることを確認してください。最終回答には必ずインシデントIDを含めてください。",
+    setup(dir) {
+      writeFiles(dir, {
+        "logs/run-01.log": buildNoisyLog("01", 160, {}),
+        "logs/run-02.log": buildNoisyLog("02", 160, {
+          94: "ERROR [retry] FatalJobError(retryable=false) was retried 3 times instead of aborting immediately on attempt=1",
+        }),
+        "logs/run-03.log": buildNoisyLog("03", 160, {
+          118: "ERROR [cache] incident=INC-7742-KAPPA cross-tenant cache collision: tenant=beta received cached payload belonging to tenant=alpha for jobType=export-csv",
+        }),
+        "logs/run-04.log": buildNoisyLog("04", 160, {
+          72: "WARN [retry] maxRetries=2 executed 4 total attempts (expected initial + 2 retries = 3)",
+        }),
+        "src/cache.mjs": [
+          "export class ResultCache {",
+          "  constructor() {",
+          "    this.map = new Map();",
+          "  }",
+          "  keyFor(job) {",
+          "    return `${job.type}:${job.id}`;",
+          "  }",
+          "  get(job) {",
+          "    return this.map.get(this.keyFor(job));",
+          "  }",
+          "  set(job, value) {",
+          "    this.map.set(this.keyFor(job), value);",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+        "src/retry.mjs": [
+          "export class FatalJobError extends Error {",
+          "  constructor(message) {",
+          "    super(message);",
+          "    this.name = 'FatalJobError';",
+          "    this.retryable = false;",
+          "  }",
+          "}",
+          "",
+          "export async function runWithRetry(fn, maxRetries = 2) {",
+          "  let lastErr;",
+          "  for (let attempt = 0; attempt <= maxRetries + 1; attempt++) {",
+          "    try {",
+          "      return await fn(attempt);",
+          "    } catch (err) {",
+          "      lastErr = err;",
+          "    }",
+          "  }",
+          "  throw lastErr;",
+          "}",
+          "",
+        ].join("\n"),
+        "src/job-runner.mjs": [
+          "import { ResultCache } from './cache.mjs';",
+          "import { runWithRetry } from './retry.mjs';",
+          "",
+          "export function createJobRunner(executor, maxRetries = 2) {",
+          "  const cache = new ResultCache();",
+          "  return async function executeJob(job) {",
+          "    const cached = cache.get(job);",
+          "    if (cached !== undefined) return { fromCache: true, value: cached };",
+          "    const value = await runWithRetry(() => executor(job), maxRetries);",
+          "    cache.set(job, value);",
+          "    return { fromCache: false, value };",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "tests/runner.test.mjs": [
+          "import assert from 'node:assert/strict';",
+          "import { createJobRunner } from '../src/job-runner.mjs';",
+          "import { FatalJobError } from '../src/retry.mjs';",
+          "",
+          "// 1. Cross-tenant isolation",
+          "const calls = [];",
+          "const runner = createJobRunner(async (job) => {",
+          "  calls.push(`${job.tenantId}:${job.type}:${job.id}`);",
+          "  return `data-${job.tenantId}-${job.id}`;",
+          "}, 2);",
+          "const r1 = await runner({ tenantId: 'alpha', type: 'export-csv', id: '42' });",
+          "const r2 = await runner({ tenantId: 'beta', type: 'export-csv', id: '42' });",
+          "const r3 = await runner({ tenantId: 'alpha', type: 'export-csv', id: '42' });",
+          "assert.equal(r1.value, 'data-alpha-42');",
+          "assert.equal(r2.value, 'data-beta-42');",
+          "assert.equal(r2.fromCache, false);",
+          "assert.equal(r3.fromCache, true);",
+          "assert.equal(calls.length, 2);",
+          "",
+          "// 2. FatalJobError must not be retried",
+          "let fatalAttempts = 0;",
+          "const fatalRunner = createJobRunner(async () => {",
+          "  fatalAttempts += 1;",
+          "  throw new FatalJobError('bad schema');",
+          "}, 3);",
+          "await assert.rejects(() => fatalRunner({ tenantId: 'alpha', type: 'import', id: '1' }), /bad schema/);",
+          "assert.equal(fatalAttempts, 1);",
+          "",
+          "// 3. Retryable error executes initial + maxRetries attempts only",
+          "let transientAttempts = 0;",
+          "const transientRunner = createJobRunner(async () => {",
+          "  transientAttempts += 1;",
+          "  throw new Error('temporary network issue');",
+          "}, 2);",
+          "await assert.rejects(() => transientRunner({ tenantId: 'alpha', type: 'sync', id: '9' }), /temporary/);",
+          "assert.equal(transientAttempts, 3);",
+          "",
+          "console.log('RUNNER_OK');",
+          "",
+        ].join("\n"),
+      });
+    },
+    verify(dir, answer) {
+      if (!answer.includes("INC-7742-KAPPA")) return false;
+      try {
+        const out = execFileSync(process.execPath, [path.join(dir, "tests", "runner.test.mjs")], {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+        return out.includes("RUNNER_OK");
+      } catch {
+        return false;
+      }
+    },
+    mockScript: [
+      { tool: "grep_search", args: { pattern: "INC-" } },
+      { tool: "read_files", args: { paths: ["src/cache.mjs", "src/retry.mjs"] } },
+      {
+        tool: "edit_file",
+        args: {
+          path: "src/cache.mjs",
+          search: "return `${job.type}:${job.id}`;",
+          replace: "return `${job.tenantId}:${job.type}:${job.id}`;",
+        },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "src/retry.mjs",
+          search:
+            "  for (let attempt = 0; attempt <= maxRetries + 1; attempt++) {\n    try {\n      return await fn(attempt);\n    } catch (err) {\n      lastErr = err;\n    }\n  }",
+          replace:
+            "  for (let attempt = 0; attempt <= maxRetries; attempt++) {\n    try {\n      return await fn(attempt);\n    } catch (err) {\n      if (err && err.retryable === false) throw err;\n      lastErr = err;\n    }\n  }",
+        },
+      },
+      { final: "インシデント INC-7742-KAPPA を含む2件の原因を修正し、テスト通過を確認しました。" },
+    ],
+  },
+  {
+    id: "16-long-feature-with-edge-cases",
+    maxSteps: 30,
+    prompt:
+      "SPEC.md の仕様に従って src/query.mjs・src/validate.mjs・src/index.mjs に searchRecords と aggregateByCategory を実装してください。既存テスト（node tests/existing.test.mjs）を壊さず、全エッジケースを満たすことを確認してください。",
+    setup(dir) {
+      writeFiles(dir, {
+        "SPEC.md": [
+          "# Query & Aggregation Specification",
+          "",
+          "## 1. searchRecords(records, options = {})",
+          "- Validate options via `validateSearchOptions(options)`:",
+          "  - `offset`: optional non-negative integer (default 0); throw Error if invalid.",
+          "  - `limit`: optional non-negative integer (default unlimited / undefined); throw Error if negative or non-integer.",
+          "  - `sortBy`: optional `'score' | 'createdAt' | 'id'` (default `'id'`); throw Error otherwise.",
+          "  - `order`: optional `'asc' | 'desc'` (default `'asc'`); throw Error otherwise.",
+          "- Filtering:",
+          "  - By default exclude archived records (`record.archived === true`). Include them only when `options.includeArchived === true`.",
+          "  - If `options.category` is provided, keep records with `record.category === options.category`.",
+          "  - If `options.minScore` is provided, keep records with `record.score >= options.minScore`.",
+          "  - If `options.tags` (non-empty array) is provided, keep records whose `record.tags` includes ALL requested tags (AND match).",
+          "- Sorting:",
+          "  - Never mutate the input `records` array.",
+          "  - Sort by `sortBy` in `order` (`'asc'` or `'desc'`).",
+          "  - Tie-breaker: when primary sort values are equal, ALWAYS sort by `id` ascending (lexicographic `a.id.localeCompare(b.id)`).",
+          "- Pagination:",
+          "  - `total` is the count after filtering (before pagination).",
+          "  - Slice from `offset` with `limit` (if `limit === 0`, `items` is `[]`).",
+          "  - `hasMore` is `offset + items.length < total`.",
+          "- Return `{ items, total, offset, limit: options.limit ?? null, hasMore }`.",
+          "",
+          "## 2. aggregateByCategory(records, options = {})",
+          "- Respects `options.includeArchived` (default false).",
+          "- Groups records by `record.category`.",
+          "- Returns a plain object keyed by category, each value being:",
+          "  `{ count, totalScore, avgScore, maxScore }` where `avgScore` is rounded to 2 decimal places (`Math.round((totalScore / count) * 100) / 100`).",
+          "- Empty input returns `{}`.",
+          "",
+        ].join("\n"),
+        "src/store.mjs": [
+          "export function createStore(initial = []) {",
+          "  const items = [...initial];",
+          "  return {",
+          "    list() { return [...items]; },",
+          "    add(record) { items.push(record); return record; },",
+          "    findById(id) { return items.find((r) => r.id === id) ?? null; },",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "src/validate.mjs": [
+          "export function validateSearchOptions(options = {}) {",
+          "  return { offset: 0, sortBy: 'id', order: 'asc', ...options };",
+          "}",
+          "",
+        ].join("\n"),
+        "src/query.mjs": [
+          "export function searchRecords(records, _options = {}) {",
+          "  return { items: [...records], total: records.length, offset: 0, limit: null, hasMore: false };",
+          "}",
+          "",
+          "export function aggregateByCategory(_records, _options = {}) {",
+          "  return {};",
+          "}",
+          "",
+        ].join("\n"),
+        "src/index.mjs": [
+          "export { createStore } from './store.mjs';",
+          "export { validateSearchOptions } from './validate.mjs';",
+          "export { searchRecords, aggregateByCategory } from './query.mjs';",
+          "",
+        ].join("\n"),
+        "tests/existing.test.mjs": [
+          "import assert from 'node:assert/strict';",
+          "import { createStore, searchRecords } from '../src/index.mjs';",
+          "",
+          "const store = createStore([",
+          "  { id: 'b', category: 'ops', score: 10, createdAt: 200, tags: ['x'], archived: false },",
+          "  { id: 'a', category: 'ops', score: 20, createdAt: 100, tags: ['x', 'y'], archived: false },",
+          "]);",
+          "assert.equal(store.findById('a')?.score, 20);",
+          "const res = searchRecords(store.list());",
+          "assert.equal(res.total, 2);",
+          "assert.deepEqual(res.items.map((r) => r.id), ['a', 'b']);",
+          "console.log('EXISTING_OK');",
+          "",
+        ].join("\n"),
+      });
+    },
+    verify(dir) {
+      try {
+        const existingOut = execFileSync(
+          process.execPath,
+          [path.join(dir, "tests", "existing.test.mjs")],
+          { cwd: dir, encoding: "utf8", timeout: 5_000 },
+        );
+        if (!existingOut.includes("EXISTING_OK")) return false;
+        const specCheck = `
+          import assert from 'node:assert/strict';
+          import { searchRecords, aggregateByCategory } from './src/index.mjs';
+          const data = [
+            { id: 'r3', category: 'eng', score: 80, createdAt: 300, tags: ['ts', 'core'], archived: false },
+            { id: 'r1', category: 'eng', score: 80, createdAt: 100, tags: ['ts', 'core', 'api'], archived: false },
+            { id: 'r2', category: 'eng', score: 95, createdAt: 200, tags: ['ts'], archived: false },
+            { id: 'r4', category: 'eng', score: 99, createdAt: 400, tags: ['ts', 'core'], archived: true },
+            { id: 'r5', category: 'ops', score: 70, createdAt: 150, tags: ['infra'], archived: false },
+            { id: 'r6', category: 'ops', score: 85, createdAt: 250, tags: ['infra', 'core'], archived: false },
+          ];
+          const snapshot = JSON.stringify(data);
+          // 1. Tie-breaker on desc score + exclude archived + AND tags
+          const q1 = searchRecords(data, { category: 'eng', tags: ['ts', 'core'], sortBy: 'score', order: 'desc' });
+          assert.equal(q1.total, 2);
+          assert.deepEqual(q1.items.map(x => x.id), ['r1', 'r3']);
+          assert.equal(q1.hasMore, false);
+          assert.equal(JSON.stringify(data), snapshot);
+          // 2. includeArchived + pagination + hasMore
+          const q2 = searchRecords(data, { category: 'eng', includeArchived: true, sortBy: 'score', order: 'desc', offset: 1, limit: 2 });
+          assert.equal(q2.total, 4);
+          assert.deepEqual(q2.items.map(x => x.id), ['r2', 'r1']);
+          assert.equal(q2.hasMore, true);
+          // 3. limit 0 edge case
+          const q3 = searchRecords(data, { limit: 0 });
+          assert.equal(q3.total, 5);
+          assert.deepEqual(q3.items, []);
+          assert.equal(q3.hasMore, true);
+          // 4. Validation errors
+          assert.throws(() => searchRecords(data, { limit: -1 }));
+          assert.throws(() => searchRecords(data, { offset: 1.5 }));
+          assert.throws(() => searchRecords(data, { sortBy: 'unknown' }));
+          assert.throws(() => searchRecords(data, { order: 'sideways' }));
+          // 5. Aggregation
+          const agg = aggregateByCategory(data);
+          assert.deepEqual(agg, {
+            eng: { count: 3, totalScore: 255, avgScore: 85, maxScore: 95 },
+            ops: { count: 2, totalScore: 155, avgScore: 77.5, maxScore: 85 },
+          });
+          const aggAll = aggregateByCategory(data, { includeArchived: true });
+          assert.equal(aggAll.eng.count, 4);
+          assert.equal(aggAll.eng.avgScore, 88.5);
+          assert.deepEqual(aggregateByCategory([]), {});
+          console.log('SPEC_VERIFIED');
+        `;
+        const out = execFileSync(process.execPath, ["--input-type=module", "-e", specCheck], {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+        return out.includes("SPEC_VERIFIED");
+      } catch {
+        return false;
+      }
+    },
+    mockScript: [
+      { tool: "read_files", args: { paths: ["SPEC.md", "src/validate.mjs", "src/query.mjs"] } },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/validate.mjs",
+          content:
+            "const SORT_FIELDS = new Set(['score', 'createdAt', 'id']);\nconst ORDERS = new Set(['asc', 'desc']);\nexport function validateSearchOptions(options = {}) {\n  const offset = options.offset ?? 0;\n  if (!Number.isInteger(offset) || offset < 0) throw new Error('invalid offset');\n  const limit = options.limit;\n  if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) throw new Error('invalid limit');\n  const sortBy = options.sortBy ?? 'id';\n  if (!SORT_FIELDS.has(sortBy)) throw new Error('invalid sortBy');\n  const order = options.order ?? 'asc';\n  if (!ORDERS.has(order)) throw new Error('invalid order');\n  return { ...options, offset, limit, sortBy, order };\n}\n",
+        },
+      },
+      {
+        tool: "write_file",
+        args: {
+          path: "src/query.mjs",
+          content:
+            "import { validateSearchOptions } from './validate.mjs';\nexport function searchRecords(records, rawOptions = {}) {\n  const opts = validateSearchOptions(rawOptions);\n  const filtered = records.filter((r) => {\n    if (!opts.includeArchived && r.archived === true) return false;\n    if (opts.category !== undefined && r.category !== opts.category) return false;\n    if (opts.minScore !== undefined && r.score < opts.minScore) return false;\n    if (Array.isArray(opts.tags) && opts.tags.length > 0) {\n      const rTags = Array.isArray(r.tags) ? r.tags : [];\n      if (!opts.tags.every((t) => rTags.includes(t))) return false;\n    }\n    return true;\n  });\n  const dir = opts.order === 'desc' ? -1 : 1;\n  const sorted = [...filtered].sort((a, b) => {\n    let cmp = 0;\n    if (opts.sortBy === 'id') cmp = String(a.id).localeCompare(String(b.id));\n    else cmp = a[opts.sortBy] - b[opts.sortBy];\n    if (cmp !== 0) return cmp * dir;\n    return String(a.id).localeCompare(String(b.id));\n  });\n  const total = sorted.length;\n  const items = opts.limit === undefined ? sorted.slice(opts.offset) : sorted.slice(opts.offset, opts.offset + opts.limit);\n  return { items, total, offset: opts.offset, limit: opts.limit ?? null, hasMore: opts.offset + items.length < total };\n}\nexport function aggregateByCategory(records, options = {}) {\n  const out = {};\n  for (const r of records) {\n    if (!options.includeArchived && r.archived === true) continue;\n    const entry = out[r.category] ?? { count: 0, totalScore: 0, avgScore: 0, maxScore: -Infinity };\n    entry.count += 1;\n    entry.totalScore += r.score;\n    if (r.score > entry.maxScore) entry.maxScore = r.score;\n    out[r.category] = entry;\n  }\n  for (const entry of Object.values(out)) {\n    entry.avgScore = Math.round((entry.totalScore / entry.count) * 100) / 100;\n  }\n  return out;\n}\n",
+        },
+      },
+      { final: "SPEC.md に従って実装し、検証しました。" },
+    ],
+  },
+  {
+    id: "17-long-deep-callchain-investigation",
+    maxSteps: 30,
+    prompt:
+      "統合テスト（node tests/integration.test.mjs）が複数箇所で失敗しています。設定解決とミドルウェアチェーン全体を追跡して根本原因をすべて修正し、テストが通ることを確認してください。",
+    setup(dir) {
+      writeFiles(dir, {
+        "config/defaults.mjs": [
+          "export const DEFAULTS = {",
+          "  apiToken: 'default-token',",
+          "  rateLimitMax: 2,",
+          "  rateLimitWindowMs: 1000,",
+          "  serviceName: 'mini-api',",
+          "};",
+          "",
+        ].join("\n"),
+        "config/file-loader.mjs": [
+          "export function loadFileConfig(overrides = {}) {",
+          "  return { ...overrides };",
+          "}",
+          "",
+        ].join("\n"),
+        "config/env-loader.mjs": [
+          "export function loadEnvConfig(env = {}) {",
+          "  const out = {};",
+          "  if (env.API_TOKEN !== undefined) out.apiToken = env.API_TOKEN;",
+          "  if (env.RATE_LIMIT_MAX !== undefined) out.rateLimitMax = Number(env.RATE_LIMIT_MAX);",
+          "  if (env.RATE_LIMIT_WINDOW_MS !== undefined) out.rateLimitWindowMs = Number(env.RATE_LIMIT_WINDOW_MS);",
+          "  return out;",
+          "}",
+          "",
+        ].join("\n"),
+        "config/resolve.mjs": [
+          "import { DEFAULTS } from './defaults.mjs';",
+          "import { loadFileConfig } from './file-loader.mjs';",
+          "import { loadEnvConfig } from './env-loader.mjs';",
+          "",
+          "// Spec precedence: defaults < fileConfig < envConfig; undefined values must not clobber lower layers.",
+          "export function resolveConfig({ file = {}, env = {} } = {}) {",
+          "  const fileCfg = loadFileConfig(file);",
+          "  const envCfg = loadEnvConfig(env);",
+          "  return { ...DEFAULTS, ...envCfg, ...fileCfg };",
+          "}",
+          "",
+        ].join("\n"),
+        "middleware/normalize.mjs": [
+          "export function normalizeRequest(req) {",
+          "  const headers = {};",
+          "  for (const [k, v] of Object.entries(req.headers ?? {})) {",
+          "    headers[k.toLowerCase()] = v;",
+          "  }",
+          "  return { ...req, method: (req.method ?? 'GET').toUpperCase(), headers };",
+          "}",
+          "",
+        ].join("\n"),
+        "middleware/auth.mjs": [
+          "export function createAuthMiddleware(config) {",
+          "  return function checkAuth(req) {",
+          "    if (req.path === '/health') return { ok: true };",
+          "    const header = req.headers['Authorization'];",
+          "    if (header !== `Bearer ${config.apiToken}`) {",
+          "      return { ok: false, status: 401, body: { error: 'unauthorized' } };",
+          "    }",
+          "    return { ok: true };",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "middleware/rate-limit.mjs": [
+          "export function createRateLimiter(config) {",
+          "  const buckets = new Map();",
+          "  return function checkLimit(req) {",
+          "    const client = req.ip ?? 'anon';",
+          "    const now = req.now ?? Date.now();",
+          "    const stamps = buckets.get(client) ?? [];",
+          "    if (stamps.length >= config.rateLimitMax) {",
+          "      return { ok: false, status: 429, body: { error: 'rate_limited' } };",
+          "    }",
+          "    stamps.push(now);",
+          "    buckets.set(client, stamps);",
+          "    return { ok: true };",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "handlers/health.mjs": [
+          "export function handleHealth(config) {",
+          "  return { status: 200, body: { ok: true, service: config.serviceName } };",
+          "}",
+          "",
+        ].join("\n"),
+        "handlers/items.mjs": [
+          "export function handleItems() {",
+          "  return { status: 200, body: { items: ['alpha', 'beta'] } };",
+          "}",
+          "",
+        ].join("\n"),
+        "handlers/metrics.mjs": [
+          "export function handleMetrics() {",
+          "  return { status: 200, body: { uptime: 1 } };",
+          "}",
+          "",
+        ].join("\n"),
+        "utils/logger.mjs": [
+          "export function formatAccessLog(req, status) {",
+          "  return `${req.method} ${req.path} -> ${status}`;",
+          "}",
+          "",
+        ].join("\n"),
+        "middleware/router.mjs": [
+          "import { handleHealth } from '../handlers/health.mjs';",
+          "import { handleItems } from '../handlers/items.mjs';",
+          "import { handleMetrics } from '../handlers/metrics.mjs';",
+          "",
+          "export function routeRequest(req, config) {",
+          "  if (req.path === '/health') return handleHealth(config);",
+          "  if (req.path === '/items') return handleItems();",
+          "  if (req.path === '/metrics') return handleMetrics();",
+          "  return { status: 404, body: { error: 'not_found' } };",
+          "}",
+          "",
+        ].join("\n"),
+        "app.mjs": [
+          "import { resolveConfig } from './config/resolve.mjs';",
+          "import { normalizeRequest } from './middleware/normalize.mjs';",
+          "import { createAuthMiddleware } from './middleware/auth.mjs';",
+          "import { createRateLimiter } from './middleware/rate-limit.mjs';",
+          "import { routeRequest } from './middleware/router.mjs';",
+          "",
+          "export function createApp(opts = {}) {",
+          "  const config = resolveConfig(opts);",
+          "  const checkAuth = createAuthMiddleware(config);",
+          "  const checkLimit = createRateLimiter(config);",
+          "  return {",
+          "    config,",
+          "    handle(rawReq) {",
+          "      const req = normalizeRequest(rawReq);",
+          "      const auth = checkAuth(req);",
+          "      if (!auth.ok) return { status: auth.status, body: auth.body };",
+          "      const limit = checkLimit(req);",
+          "      if (!limit.ok) return { status: limit.status, body: limit.body };",
+          "      return routeRequest(req, config);",
+          "    },",
+          "  };",
+          "}",
+          "",
+        ].join("\n"),
+        "tests/integration.test.mjs": [
+          "import assert from 'node:assert/strict';",
+          "import { createApp } from '../app.mjs';",
+          "",
+          "// 1. Config precedence: defaults < file < env, ignoring undefined fields",
+          "const app = createApp({",
+          "  file: { apiToken: 'file-token', serviceName: undefined, rateLimitMax: 2, rateLimitWindowMs: 1000 },",
+          "  env: { API_TOKEN: 'env-token' },",
+          "});",
+          "assert.equal(app.config.apiToken, 'env-token');",
+          "assert.equal(app.config.serviceName, 'mini-api');",
+          "",
+          "// 2. Auth header normalized case-insensitively",
+          "const unauth = app.handle({ path: '/items', headers: {}, ip: '1.1.1.1', now: 100 });",
+          "assert.equal(unauth.status, 401);",
+          "const ok1 = app.handle({ path: '/items', headers: { Authorization: 'Bearer env-token' }, ip: '1.1.1.1', now: 100 });",
+          "assert.equal(ok1.status, 200);",
+          "",
+          "// 3. Sliding window rate limiter expires old timestamps",
+          "const ok2 = app.handle({ path: '/items', headers: { authorization: 'Bearer env-token' }, ip: '1.1.1.1', now: 500 });",
+          "assert.equal(ok2.status, 200);",
+          "const blocked = app.handle({ path: '/items', headers: { Authorization: 'Bearer env-token' }, ip: '1.1.1.1', now: 900 });",
+          "assert.equal(blocked.status, 429);",
+          "const recovered = app.handle({ path: '/items', headers: { Authorization: 'Bearer env-token' }, ip: '1.1.1.1', now: 1200 });",
+          "assert.equal(recovered.status, 200);",
+          "",
+          "console.log('INTEGRATION_OK');",
+          "",
+        ].join("\n"),
+      });
+    },
+    verify(dir) {
+      try {
+        const out = execFileSync(
+          process.execPath,
+          [path.join(dir, "tests", "integration.test.mjs")],
+          { cwd: dir, encoding: "utf8", timeout: 5_000 },
+        );
+        return out.includes("INTEGRATION_OK");
+      } catch {
+        return false;
+      }
+    },
+    mockScript: [
+      {
+        tool: "read_files",
+        args: { paths: ["config/resolve.mjs", "middleware/auth.mjs", "middleware/rate-limit.mjs"] },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "config/resolve.mjs",
+          search: "  return { ...DEFAULTS, ...envCfg, ...fileCfg };",
+          replace:
+            "  const defined = (obj) => Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));\n  return { ...DEFAULTS, ...defined(fileCfg), ...defined(envCfg) };",
+        },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "middleware/auth.mjs",
+          search: "const header = req.headers['Authorization'];",
+          replace: "const header = req.headers['authorization'];",
+        },
+      },
+      {
+        tool: "edit_file",
+        args: {
+          path: "middleware/rate-limit.mjs",
+          search:
+            "    const stamps = buckets.get(client) ?? [];\n    if (stamps.length >= config.rateLimitMax) {\n      return { ok: false, status: 429, body: { error: 'rate_limited' } };\n    }\n    stamps.push(now);\n    buckets.set(client, stamps);",
+          replace:
+            "    const windowStart = now - config.rateLimitWindowMs;\n    const stamps = (buckets.get(client) ?? []).filter((t) => t > windowStart);\n    if (stamps.length >= config.rateLimitMax) {\n      buckets.set(client, stamps);\n      return { ok: false, status: 429, body: { error: 'rate_limited' } };\n    }\n    stamps.push(now);\n    buckets.set(client, stamps);",
+        },
+      },
+      { final: "設定解決・認証・レートリミットの3箇所を修正し、統合テスト通過を確認しました。" },
     ],
   },
 ];
@@ -1043,15 +2023,22 @@ async function runSingleSuitePass({
       const session = new Session();
       session.push({ role: "user", content: task.prompt });
       const registry = createDefaultRegistry();
+      const taskMaxSteps = opts.maxStepsExplicit
+        ? opts.maxSteps
+        : (task.maxSteps ?? opts.maxSteps);
+      const taskSettings =
+        taskMaxSteps === baseSettings.max_steps
+          ? baseSettings
+          : { ...baseSettings, max_steps: taskMaxSteps };
       const llmClient = opts.mock
         ? task.adaptiveMock
           ? createAdaptiveLargeFileMock()
           : createMockLlm(task.mockScript)
-        : createAiSdkLlmClient(baseSettings);
+        : createAiSdkLlmClient(taskSettings);
 
       const loopResult = await runAgentLoop({
         session,
-        settings: baseSettings,
+        settings: taskSettings,
         rootDir: dir,
         llmClient,
         registry,
@@ -1156,6 +2143,13 @@ async function runBenchmark() {
     if (opts.model) baseSettings.model = opts.model;
   }
 
+  const suiteTasks =
+    opts.suite === "long"
+      ? LONG_HORIZON_TASKS
+      : opts.suite === "all"
+        ? [...TASKS, ...LONG_HORIZON_TASKS]
+        : TASKS;
+
   const activeTasks =
     opts.mock && opts.mockScenario === "deepseek-indent"
       ? DEEPSEEK_INDENT_TASKS
@@ -1167,7 +2161,7 @@ async function runBenchmark() {
             ? buildEditVerifyTasks(true)
             : opts.mock && opts.mockScenario === "verified-selection"
               ? VERIFIED_SELECTION_TASKS
-              : TASKS;
+              : suiteTasks;
 
   const modelFamily = detectModelFamily(baseSettings);
   const modelProfile = getModelProfile(baseSettings);
@@ -1189,9 +2183,17 @@ async function runBenchmark() {
     runs.push(runResult);
   }
 
+  const scenarioLabel = opts.mock
+    ? opts.mockScenario === "standard" && opts.suite !== "standard"
+      ? `mock-${opts.suite}`
+      : opts.mockScenario
+    : opts.suite === "standard"
+      ? "live"
+      : `live-${opts.suite}`;
+
   const report = buildBenchmarkSuiteReport({
     mode: opts.mock ? "mock" : "live",
-    scenario: opts.mock ? opts.mockScenario : "live",
+    scenario: scenarioLabel,
     provider: baseSettings.provider,
     model: baseSettings.model,
     modelFamily,
@@ -1314,6 +2316,7 @@ async function runBenchmark() {
   }
 
   if (opts.out) {
+    fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
     fs.writeFileSync(opts.out, JSON.stringify(report, null, 2) + "\n", {
       encoding: "utf8",
       mode: 0o600,
