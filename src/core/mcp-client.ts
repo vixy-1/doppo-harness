@@ -434,33 +434,25 @@ export class McpStdioClient {
       : target.args;
     const filteredEnv = buildMcpChildEnv(this.config.env);
 
-    let finalCommand = target.command;
-    let finalArgs = spawnArgs;
-    let finalEnv = filteredEnv;
-    let finalShell = useShell;
-    if (!useShell && process.platform === "linux") {
-      const sandboxSpec = buildMcpSandboxInvocation({
-        command: target.command,
-        args: spawnArgs,
-        filteredEnv,
-        networkEgress: this.networkEgress,
-      });
-      if (!sandboxSpec.ok) {
-        throw new Error(
-          `MCP server ${this.config.name}: sandbox unavailable (${sandboxSpec.code}): ${sandboxSpec.reason}`,
-        );
-      }
-      finalCommand = sandboxSpec.command;
-      finalArgs = sandboxSpec.args;
-      finalEnv = sandboxSpec.env;
-      finalShell = false;
+    // Always enforce OS sandbox fail-closed for stdio MCP servers (never fall
+    // back to unsandboxed spawning on unsupported platforms or missing runtime).
+    const sandboxSpec = buildMcpSandboxInvocation({
+      command: target.command,
+      args: spawnArgs,
+      filteredEnv,
+      networkEgress: this.networkEgress,
+    });
+    if (!sandboxSpec.ok) {
+      throw new Error(
+        `MCP server ${this.config.name}: sandbox unavailable (${sandboxSpec.code}): ${sandboxSpec.reason}`,
+      );
     }
 
-    const child = spawn(finalCommand, finalArgs, {
+    const child = spawn(sandboxSpec.command, sandboxSpec.args, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: finalEnv,
+      env: sandboxSpec.env,
       windowsHide: true,
-      shell: finalShell,
+      shell: false,
       detached: process.platform !== "win32",
     });
     this.child = child;

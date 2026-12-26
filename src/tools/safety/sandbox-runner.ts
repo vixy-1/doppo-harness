@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { NetworkEgressMode } from "../../config/settings.js";
-import { STAGING_MARKER } from "../../core/workspace-sync.js";
+import { computeProjectId, STAGING_MARKER } from "../../core/workspace-sync.js";
 import { isWithinRoot } from "./path-utils.js";
 
 /**
@@ -253,14 +253,24 @@ function appendSystemRuntimeMounts(
   }
 
   // If Node itself lives outside /usr (e.g. nvm/fnm/custom install), expose its
-  // installation prefix read-only so `node` remains executable inside sandbox.
+  // installation prefix read-only ONLY if it is a dedicated toolchain directory
+  // (never `/`, `/tmp`, `/home`, `/root`, or a top-level `/home/<user>`).
   try {
     const realExec = fs.realpathSync(execPath);
     if (!isWithinRoot("/usr", realExec)) {
       const binDir = path.dirname(realExec);
       const prefixDir =
         path.basename(binDir) === "bin" ? path.dirname(binDir) : binDir;
-      if (prefixDir !== "/" && prefixDir !== "/home" && prefixDir !== "/root") {
+      const isTopLevelUserHome = /^\/home\/[^/]+$/.test(prefixDir);
+      const unsafePrefix =
+        prefixDir === "/" ||
+        prefixDir === "/tmp" ||
+        prefixDir === "/home" ||
+        prefixDir === "/root" ||
+        isTopLevelUserHome;
+      if (unsafePrefix) {
+        bwrapArgs.push("--ro-bind", realExec, realExec);
+      } else {
         bwrapArgs.push("--ro-bind", prefixDir, prefixDir);
       }
     }
@@ -286,12 +296,15 @@ function collectVerifiedStagingNodeModules(realRootDir: string): string[] {
   if (!markerStat.isFile() || markerStat.size > 64 * 1024) return [];
 
   let sourcePathRaw: unknown;
+  let markerProjectId: unknown;
   try {
     const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8")) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return [];
     }
-    sourcePathRaw = (parsed as Record<string, unknown>).sourcePath;
+    const obj = parsed as Record<string, unknown>;
+    sourcePathRaw = obj.sourcePath;
+    markerProjectId = obj.projectId;
   } catch {
     return [];
   }
@@ -302,6 +315,18 @@ function collectVerifiedStagingNodeModules(realRootDir: string): string[] {
     realSource = fs.realpathSync(sourcePathRaw);
     if (!fs.statSync(realSource).isDirectory()) return [];
   } catch {
+    return [];
+  }
+  // Verify the workspace directory basename matches the deterministic staging
+  // projectId for `sourcePath` so a forged `.doppo-staging` inside an ordinary
+  // repository cannot trick the sandbox into mounting host `node_modules`.
+  const expectedProjectId = computeProjectId(sourcePathRaw);
+  const expectedRealProjectId = computeProjectId(realSource);
+  const rootBase = path.basename(realRootDir);
+  if (
+    (rootBase !== expectedProjectId && rootBase !== expectedRealProjectId) ||
+    (typeof markerProjectId === "string" && markerProjectId !== rootBase)
+  ) {
     return [];
   }
 
@@ -480,10 +505,18 @@ export function buildShellSandboxInvocation(
   bwrapArgs.push("--bind", realRootDir, "/workspace", "--chdir", "/workspace");
 
   // Protect .git (both repository directory and worktree pointer file) read-only.
+  // Fail closed if .git is a symlink so it cannot bypass read-only protection.
   const gitEntry = path.join(realRootDir, ".git");
   try {
     const gitStat = fs.lstatSync(gitEntry);
-    if (!gitStat.isSymbolicLink() && (gitStat.isDirectory() || gitStat.isFile())) {
+    if (gitStat.isSymbolicLink()) {
+      return {
+        ok: false,
+        code: "workspace_invalid",
+        reason: "Workspace .git entry is a symbolic link; refusing unsandboxed or writable .git access (fail-closed)",
+      };
+    }
+    if (gitStat.isDirectory() || gitStat.isFile()) {
       bwrapArgs.push("--ro-bind", gitEntry, "/workspace/.git");
     }
   } catch (err) {
@@ -493,6 +526,32 @@ export function buildShellSandboxInvocation(
         ok: false,
         code: "workspace_invalid",
         reason: `Failed to inspect .git entry in workspace (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // Protect .doppo-staging marker read-only when present so sandboxed commands
+  // cannot forge `sourcePath` or tamper with WorkspaceSync verification.
+  const stagingMarkerEntry = path.join(realRootDir, STAGING_MARKER);
+  try {
+    const markerStat = fs.lstatSync(stagingMarkerEntry);
+    if (markerStat.isSymbolicLink()) {
+      return {
+        ok: false,
+        code: "workspace_invalid",
+        reason: "Workspace .doppo-staging marker is a symbolic link (fail-closed)",
+      };
+    }
+    if (markerStat.isFile()) {
+      bwrapArgs.push("--ro-bind", stagingMarkerEntry, `/workspace/${STAGING_MARKER}`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      return {
+        ok: false,
+        code: "workspace_invalid",
+        reason: `Failed to inspect ${STAGING_MARKER} in workspace (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
       };
     }
   }
