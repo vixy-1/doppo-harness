@@ -29,7 +29,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
   "「## 5. 再開手順」には、圧縮直前までに完了した作業と、次に実行すべき具体的なアクション（使うツール名・対象パスを含む）を箇条書きで必ず引き継いでください。",
 ].join("\n");
 
-function estimateStringTokens(text: string): number {
+export function estimateStringTokens(text: string): number {
   let tokens = 0;
   for (let i = 0; i < text.length; i++) {
     tokens += text.charCodeAt(i) > 0x7f ? 0.7 : 0.25;

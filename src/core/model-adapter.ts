@@ -488,3 +488,72 @@ export function resolveEffectiveMaxTokens(settings: MaxTokensSettings): number {
     Math.max(configured, profile.minReasoningMaxTokens),
   );
 }
+
+/** Settings subset needed to resolve a model-aware compaction trigger. */
+type CompactionBudgetSettings = Pick<
+  Settings,
+  | "provider"
+  | "model"
+  | "reasoning_effort"
+  | "compat_provider"
+  | "max_tokens"
+  | "compaction_threshold_tokens"
+>;
+
+/** Safe fallback when `compaction_threshold_tokens` is missing or unusable. */
+const FALLBACK_COMPACTION_THRESHOLD_TOKENS = 180_000;
+/** Settings-schema minimum: the adaptive cap never pushes the trigger lower. */
+const MIN_COMPACTION_THRESHOLD_TOKENS = 4_000;
+/**
+ * Share of the model's usable window where auto-compaction fires. The
+ * remainder absorbs estimator error and provider-side accounting differences.
+ */
+const COMPACTION_WINDOW_SAFETY_RATIO = 0.8;
+
+/**
+ * Caps the auto-compaction trigger by what the selected model can actually
+ * hold: `contextWindow - max_tokens (output reservation) - tool definitions`.
+ *
+ * A fixed threshold (default 180k) can never fire on smaller-window models
+ * (e.g. 128k), so the provider would reject the request instead of the harness
+ * compacting first. Models without a catalog context window keep the
+ * configured value untouched.
+ */
+export function resolveEffectiveCompactionThreshold(
+  settings: CompactionBudgetSettings,
+  toolDefinitionTokens = 0,
+): number {
+  const configured =
+    typeof settings.compaction_threshold_tokens === "number" &&
+    Number.isFinite(settings.compaction_threshold_tokens) &&
+    settings.compaction_threshold_tokens > 0
+      ? Math.floor(settings.compaction_threshold_tokens)
+      : FALLBACK_COMPACTION_THRESHOLD_TOKENS;
+  const lookupProvider =
+    settings.provider === "custom" ? settings.compat_provider : settings.provider;
+  const contextWindow = getModelPreset(
+    lookupProvider,
+    settings.model,
+  )?.contextWindow;
+  if (
+    contextWindow === undefined ||
+    Number.isNaN(contextWindow) ||
+    contextWindow <= 0
+  ) {
+    return configured;
+  }
+  const safeToolTokens =
+    typeof toolDefinitionTokens === "number" &&
+    Number.isFinite(toolDefinitionTokens) &&
+    toolDefinitionTokens > 0
+      ? Math.floor(toolDefinitionTokens)
+      : 0;
+  const reserved = resolveEffectiveMaxTokens(settings) + safeToolTokens;
+  const usable = contextWindow - reserved;
+  if (usable <= 0) return MIN_COMPACTION_THRESHOLD_TOKENS;
+  const windowCap = Math.floor(usable * COMPACTION_WINDOW_SAFETY_RATIO);
+  return Math.max(
+    MIN_COMPACTION_THRESHOLD_TOKENS,
+    Math.min(configured, windowCap),
+  );
+}

@@ -21,6 +21,7 @@ import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
   createTokenEstimator,
+  estimateStringTokens,
   pruneOldToolOutputs,
   splitMessagesForCompaction,
   type ContextManager,
@@ -70,6 +71,7 @@ import {
   applyEditFormatToProfile,
   filterRegistryForEditFormat,
   getModelProfile,
+  resolveEffectiveCompactionThreshold,
   resolveEffectiveMaxTokens,
   type EditFormatMode,
 } from "./model-adapter.js";
@@ -597,8 +599,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   // The protocol can be downgraded to `text` mid-run when a provider that the
   // user configured as `openai` turns out to emit text-embedded tool calls
   // instead of native ones. Prepare both forms up front so the switch is sync.
-  const textDirective = buildTextProtocolDirective(
-    await effectiveRegistry.toJsonSchemas(),
+  const toolJsonSchemas = await effectiveRegistry.toJsonSchemas();
+  const textDirective = buildTextProtocolDirective(toolJsonSchemas);
+  // Tool definitions ride on every request, so they consume context window that
+  // history cannot use. Count them (plus the output reservation) when deciding
+  // where auto-compaction must fire for this model.
+  const effectiveCompactionThreshold = resolveEffectiveCompactionThreshold(
+    settings,
+    estimateStringTokens(JSON.stringify(toolJsonSchemas)),
   );
   const nativeTools =
     modelProfile.family === "gemini"
@@ -917,11 +925,11 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         let estimatedTokens = estimateRunTokens(session.messages, fixedSystem);
         let beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
         const minMicroThreshold = Math.floor(
-          settings.compaction_threshold_tokens * 0.65,
+          effectiveCompactionThreshold * 0.65,
         );
         if (
           beforeTokens >= minMicroThreshold &&
-          beforeTokens < settings.compaction_threshold_tokens
+          beforeTokens < effectiveCompactionThreshold
         ) {
           const prevEstimatedTokens = estimatedTokens;
           const pruned = pruneOldToolOutputs(session.messages);
@@ -936,7 +944,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           if (
             shouldApplyMicroCompaction({
               beforeTokens,
-              compactionThresholdTokens: settings.compaction_threshold_tokens,
+              compactionThresholdTokens: effectiveCompactionThreshold,
               lastTurnInputTokens,
               lastTurnCachedInputTokens,
               turn,
@@ -967,7 +975,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             });
           }
         }
-        if (beforeTokens >= settings.compaction_threshold_tokens) {
+        if (beforeTokens >= effectiveCompactionThreshold) {
           const { older } = splitMessagesForCompaction(session.messages, 2);
           // Guard against consecutive re-compaction:
           //  - skip the turn(s) right after a compaction (the just-inserted
