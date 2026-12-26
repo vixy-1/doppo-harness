@@ -11,7 +11,8 @@ import {
 } from "./safety/diagnostics.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
 import { editReadGuardError } from "./safety/read-guard.js";
-import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import { evaluateWriteGate } from "./safety/sensitive-paths.js";
+import { formatGateError, recordGateDecision } from "./safety/pre-tool-gate.js";
 import { checkSyntax } from "./safety/syntax-check.js";
 import {
   applyResolvedRangeEdits,
@@ -318,6 +319,13 @@ export function createEditRangeTool(): HarnessTool<EditRangeInput> {
           target = resolveSafePath(ctx.rootDir, hunk.rawPath);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          recordGateDecision(ctx.onGateDecision, "edit_range", {
+            state: "indeterminate",
+            gate: "path_safety",
+            code: "path_resolution_failed",
+            reason: `パス検証に失敗したため編集を拒否しました: ${hunk.rawPath}`,
+            error: msg,
+          });
           return {
             ok: false,
             output: `ERROR: ${msg}${batchNote}`,
@@ -325,11 +333,16 @@ export function createEditRangeTool(): HarnessTool<EditRangeInput> {
           };
         }
 
-        const blocked = writeBlockedReason(target, ctx.rootDir);
-        if (blocked) {
+        const writeGate = evaluateWriteGate(target, ctx.rootDir);
+        if (writeGate.state !== "allow") {
+          recordGateDecision(ctx.onGateDecision, "edit_range", writeGate);
+          const msg =
+            writeGate.state === "indeterminate"
+              ? formatGateError(writeGate)
+              : `ERROR: ${writeGate.reason}`;
           return {
             ok: false,
-            output: `ERROR: ${blocked}${batchNote}`,
+            output: `${msg}${batchNote}`,
             meta: { failureCategory: "guard_rejected" },
           };
         }

@@ -515,6 +515,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const dedup = new ToolCallDeduplicator({ rootDir });
   const backgroundProcesses = new BackgroundProcessManager();
 
+  let gateTurn = 0;
   const toolCtx = {
     rootDir,
     session,
@@ -528,6 +529,28 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     extraDirs: session.extraDirs,
     ...(doppoHome !== undefined ? { doppoHome } : {}),
     backgroundProcesses,
+    onGateDecision: (record: {
+      timestamp: string;
+      toolName: string;
+      gate: string;
+      state: "allow" | "deny" | "indeterminate";
+      code?: string;
+      reason?: string;
+      error?: string;
+    }) => {
+      if (record.state === "allow" && record.gate !== "bash_approval") return;
+      void logger
+        .write({
+          type: "gate_decision",
+          turn: gateTurn,
+          ...record,
+        })
+        .catch((err: unknown) => {
+          reporter?.error?.(
+            `gate_decision ログ書き込み失敗: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    },
   };
 
   // Adapt tool surface per model family on real runs (opt-in via
@@ -845,6 +868,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
 
       totalTurns = turn;
+      gateTurn = turn;
       session.setTurnStatus(turn, maxSteps);
       reporter?.turnStart?.(turn, maxSteps);
       emit({

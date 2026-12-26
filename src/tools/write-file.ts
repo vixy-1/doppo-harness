@@ -3,7 +3,13 @@ import path from "node:path";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
-import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import { evaluateWriteGate } from "./safety/sensitive-paths.js";
+import {
+  extractErrnoCode,
+  formatGateError,
+  recordGateDecision,
+  type GateDecision,
+} from "./safety/pre-tool-gate.js";
 import { overwriteReadGuardError } from "./safety/read-guard.js";
 import { checkSyntax } from "./safety/syntax-check.js";
 import {
@@ -19,12 +25,21 @@ const WriteFileInputSchema = z.object({
 
 type WriteFileInput = z.infer<typeof WriteFileInputSchema>;
 
-async function fileExists(filePath: string): Promise<boolean> {
+type FileExistenceCheck =
+  | { state: "exists" }
+  | { state: "missing" }
+  | { state: "indeterminate"; error: string };
+
+async function checkFileExists(filePath: string): Promise<FileExistenceCheck> {
   try {
     await fs.access(filePath);
-    return true;
-  } catch {
-    return false;
+    return { state: "exists" };
+  } catch (err) {
+    if (extractErrnoCode(err) === "ENOENT") {
+      return { state: "missing" };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return { state: "indeterminate", error: msg };
   }
 }
 
@@ -41,17 +56,46 @@ export function createWriteFileTool(): HarnessTool<WriteFileInput> {
     async execute(args, ctx) {
       const dest = resolveSafePath(ctx.rootDir, args.path);
 
-      const blocked = writeBlockedReason(dest, ctx.rootDir);
-      if (blocked) {
-        return { ok: false, output: `ERROR: ${blocked}` };
+      const writeGate = evaluateWriteGate(dest, ctx.rootDir);
+      if (writeGate.state !== "allow") {
+        recordGateDecision(ctx.onGateDecision, "write_file", writeGate);
+        return {
+          ok: false,
+          output:
+            writeGate.state === "indeterminate"
+              ? formatGateError(writeGate)
+              : `ERROR: ${writeGate.reason}`,
+        };
       }
 
       // Overwriting an existing file is a whole-file mutation, so it needs the
       // same read-before-edit guarantee as edit_file (new files need none).
-      const existed = await fileExists(dest);
+      // Fail closed if existence cannot be determined (EACCES, ELOOP, EIO, ...).
+      const existence = await checkFileExists(dest);
+      if (existence.state === "indeterminate") {
+        const indDecision: GateDecision = {
+          state: "indeterminate",
+          gate: "read_before_write",
+          code: "existence_check_failed",
+          reason: `既存ファイル確認に失敗したため書き込みを拒否しました: ${dest}`,
+          error: existence.error,
+        };
+        recordGateDecision(ctx.onGateDecision, "write_file", indDecision);
+        return {
+          ok: false,
+          output: formatGateError(indDecision),
+        };
+      }
+      const existed = existence.state === "exists";
       if (existed) {
         const guard = overwriteReadGuardError(ctx.session, dest, "write_file");
         if (guard) {
+          recordGateDecision(ctx.onGateDecision, "write_file", {
+            state: "deny",
+            gate: "read_before_write",
+            code: "unread_existing_file",
+            reason: guard,
+          });
           return { ok: false, output: guard };
         }
       }

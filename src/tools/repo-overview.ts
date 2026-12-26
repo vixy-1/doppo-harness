@@ -2,8 +2,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
-import { resolveReadPath } from "./safety/read-paths.js";
-import { isWithinRoot } from "./safety/path-utils.js";
+import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
+import {
+  formatGateError,
+  recordGateDecision,
+  type OnGateDecisionFn,
+} from "./safety/pre-tool-gate.js";
+import { evaluateReadGate } from "./safety/sensitive-paths.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -81,6 +86,7 @@ async function collectFiles(
   baseDir: string,
   maxDepth: number,
   abortSignal?: AbortSignal,
+  onGateDecision?: OnGateDecisionFn,
 ): Promise<{ files: FileNode[]; truncated: boolean }> {
   const files: FileNode[] = [];
   let truncated = false;
@@ -108,6 +114,13 @@ async function collectFiles(
           return;
         }
         const abs = path.join(dir, entry.name);
+        // Never read sensitive files (.env*, harness-config.json, credentials)
+        // to compute line counts or extract exports/routes.
+        const readGate = evaluateReadGate(abs, rootDir);
+        if (readGate.state !== "allow") {
+          recordGateDecision(onGateDecision, "repo_overview", readGate);
+          continue;
+        }
         let stat;
         try {
           stat = await fs.stat(abs);
@@ -201,16 +214,30 @@ export function createRepoOverviewTool(): HarnessTool<RepoOverviewInput> {
       "リポジトリ全体を1回で俯瞰する。ディレクトリツリー・各ファイル行数・TS/JSの主要export（関数/クラス/型/ルート）をまとめて返す。node_modules/.git/dist/.harness-backups は除外。コードレビューや大規模調査の最初に使う。",
     inputSchema: RepoOverviewInputSchema,
     async execute(args, ctx) {
-      const baseDir = args.path
-        ? resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path)
-        : ctx.rootDir;
+      const resolved = args.path
+        ? resolveReadablePathWithRoot(ctx, args.path)
+        : { absPath: ctx.rootDir, matchedRoot: ctx.rootDir };
+      const baseDir = resolved.absPath;
+      const governingRoot = resolved.matchedRoot;
+      const baseGate = evaluateReadGate(baseDir, governingRoot);
+      if (baseGate.state !== "allow") {
+        recordGateDecision(ctx.onGateDecision, "repo_overview", baseGate);
+        return {
+          ok: false,
+          output:
+            baseGate.state === "indeterminate"
+              ? formatGateError(baseGate)
+              : `ERROR: ${baseGate.reason}`,
+        };
+      }
       const maxDepth = args.max_depth ?? 8;
 
       const { files, truncated } = await collectFiles(
-        isWithinRoot(ctx.rootDir, baseDir) ? ctx.rootDir : baseDir,
+        governingRoot,
         baseDir,
         maxDepth,
         ctx.abortSignal,
+        ctx.onGateDecision,
       );
 
       if (files.length === 0) {

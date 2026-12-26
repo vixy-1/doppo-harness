@@ -1,5 +1,6 @@
 import path from "node:path";
 import { resolveRealPathThroughLinks } from "./path-utils.js";
+import { BashApprovalModeSchema } from "./pre-tool-gate.js";
 import { isEnvSecretFile, writeBlockedReason } from "./sensitive-paths.js";
 
 export type BashApprovalMode = "always" | "dangerous" | "never";
@@ -170,10 +171,71 @@ function hasStagedDownloadAndExecute(command: string): boolean {
   return false;
 }
 
-function splitSegments(command: string): string[] {
-  // Parentheses and pipes split too, so subshells like `(cd /tmp && echo x > passwd)`
-  // and pipelines give the cwd tracker one command per segment.
-  return command.split(/\r?\n|&&|\|\||;|[()|]/g);
+function splitSegments(
+  command: string,
+  platform: NodeJS.Platform,
+): { segments: string[]; unclosedQuote: boolean } {
+  // Quote-aware splitting so `echo x > "/tmp/a|b"` never gets chopped inside a
+  // quoted path, leaving an unbalanced quote that bypasses `isAbsolute`.
+  const segments: string[] = [];
+  let current = "";
+  let inQuote: "'" | '"' | null = null;
+  const flush = () => {
+    if (current.length > 0) {
+      segments.push(current);
+      current = "";
+    }
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (inQuote !== null) {
+      if (inQuote === '"' && platform !== "win32" && ch === "\\" && i + 1 < command.length) {
+        current += ch + command[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\" && platform !== "win32" && i + 1 < command.length) {
+      current += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "\r" && command[i + 1] === "\n") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "(" || ch === ")") {
+      flush();
+      continue;
+    }
+    if (
+      (ch === "&" && command[i + 1] === "&") ||
+      (ch === "|" && command[i + 1] === "|")
+    ) {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return { segments, unclosedQuote: inQuote !== null };
 }
 
 function tokenize(segment: string): string[] {
@@ -217,7 +279,7 @@ function extractContentVerbTargets(segment: string): string[] {
   let verbMatch: RegExpExecArray | null;
   while ((verbMatch = verbRe.exec(segment)) !== null) {
     const rest = segment.slice(verbMatch.index + verbMatch[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     const tokens = tokenize(chunk);
     let found: string | undefined;
     for (let i = 0; i < tokens.length; i++) {
@@ -247,7 +309,7 @@ function extractTeeTargets(segment: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = teeRe.exec(segment)) !== null) {
     const rest = segment.slice(match.index + match[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     for (const token of tokenize(chunk)) {
       if (token.startsWith("-")) continue;
       targets.push(stripQuotes(token));
@@ -263,7 +325,7 @@ function extractDestinationTargets(segment: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = commandRe.exec(segment)) !== null) {
     const rest = segment.slice(match.index + match[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     const tokens = tokenize(chunk);
     let destination: string | undefined;
     for (let i = 0; i < tokens.length; i++) {
@@ -319,7 +381,7 @@ function extractFlagTargets(segment: string): string[] {
     let match: RegExpExecArray | null;
     while ((match = spec.re.exec(segment)) !== null) {
       const rest = segment.slice(match.index + match[0].length);
-      const chunk = rest.split("|")[0] ?? "";
+      const chunk = rest;
       const tokens = tokenize(chunk);
       let found: string | undefined;
       for (let i = 0; i < tokens.length; i++) {
@@ -358,7 +420,7 @@ function extractPowerShellMutationTargets(segment: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = cmdRe.exec(segment)) !== null) {
     const rest = segment.slice(match.index + match[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     const tokens = tokenize(chunk);
     let found: string | undefined;
     for (let i = 0; i < tokens.length; i++) {
@@ -399,7 +461,7 @@ function extractCreationTargets(segment: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = cmdRe.exec(segment)) !== null) {
     const rest = segment.slice(match.index + match[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     const tokens = tokenize(chunk);
     let skipNext = false;
     for (const tok of tokens) {
@@ -430,7 +492,7 @@ function extractLinkSources(segment: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = lnRe.exec(segment)) !== null) {
     const rest = segment.slice(match.index + match[0].length);
-    const chunk = rest.split("|")[0] ?? "";
+    const chunk = rest;
     const tokens = tokenize(chunk);
     const positional: string[] = [];
     let skipNext = false;
@@ -701,6 +763,17 @@ function evaluateLinkSource(
   if (resolved === null || !ctx.roots.some((root) => isInside(ctx.p, root, resolved))) {
     return `${REASON_LINK_ESCAPE}: ${source}`;
   }
+  // Realpath check: an existing in-workspace symlink pointing outside must not
+  // be allowed as the source of another symlink. Fail closed on resolution errors.
+  try {
+    const realRoot = resolveRealPathThroughLinks(ctx.rootDir);
+    const realResolved = resolveRealPathThroughLinks(resolved);
+    if (!isInside(ctx.p, realRoot, realResolved)) {
+      return `${REASON_LINK_ESCAPE}: ${source}`;
+    }
+  } catch {
+    return `${REASON_LINK_ESCAPE}: ${source}`;
+  }
   return null;
 }
 
@@ -738,7 +811,11 @@ export function classifyBashCommand(
   };
 
   let currentDir: string | null = rootDir;
-  for (const segment of splitSegments(normalized)) {
+  const { segments, unclosedQuote } = splitSegments(normalized, platform);
+  if (unclosedQuote) {
+    pushReason(reasons, "コマンド内の引用符が閉じていないため解析不能（要承認）");
+  }
+  for (const segment of segments) {
     const targets = [
       ...extractRedirectTargets(segment),
       ...extractContentVerbTargets(segment),
@@ -762,17 +839,53 @@ export function classifyBashCommand(
   return { dangerous: reasons.length > 0, reasons };
 }
 
+export interface BashApprovalCheckResult {
+  required: boolean;
+  reasons: string[];
+  /** Present when the approval gate itself could not reach a valid verdict (fail-closed Deny). */
+  indeterminate?: {
+    code: "invalid_mode" | "classifier_error";
+    reason: string;
+    error?: string;
+  };
+}
+
 export function needsBashApproval(
   mode: BashApprovalMode,
   command: string,
   rootDir: string,
   opts: ClassifyBashOptions = {},
-): { required: boolean; reasons: string[] } {
-  const classification = classifyBashCommand(command, rootDir, opts);
-  if (mode === "never") {
+): BashApprovalCheckResult {
+  const parsedMode = BashApprovalModeSchema.safeParse(mode);
+  if (!parsedMode.success) {
+    return {
+      required: true,
+      reasons: [`bash 承認モードが不正なため判定不能 (mode=${String(mode)})`],
+      indeterminate: {
+        code: "invalid_mode",
+        reason: `bash 承認モードが不正なため実行を拒否しました (mode=${String(mode)})`,
+      },
+    };
+  }
+  let classification: BashClassification;
+  try {
+    classification = classifyBashCommand(command, rootDir, opts);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      required: true,
+      reasons: [`bash 安全性判定で例外が発生しました: ${msg}`],
+      indeterminate: {
+        code: "classifier_error",
+        reason: "bash 安全性判定で例外が発生したため実行を拒否しました",
+        error: msg,
+      },
+    };
+  }
+  if (parsedMode.data === "never") {
     return { required: false, reasons: classification.reasons };
   }
-  if (mode === "always") {
+  if (parsedMode.data === "always") {
     return {
       required: true,
       reasons:

@@ -4,7 +4,8 @@ import { z } from "zod";
 import { VerifyOnSuccessSchema } from "../core/decision-reuse.js";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
-import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import { evaluateWriteGate } from "./safety/sensitive-paths.js";
+import { formatGateError, recordGateDecision } from "./safety/pre-tool-gate.js";
 import {
   editReadGuardError,
   offsetRanges,
@@ -49,9 +50,17 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
     async execute(args, ctx) {
       const target = resolveSafePath(ctx.rootDir, args.path);
 
-      const blocked = writeBlockedReason(target, ctx.rootDir);
-      if (blocked) {
-        return { ok: false, output: `ERROR: ${blocked}` };
+      const writeGate = evaluateWriteGate(target, ctx.rootDir);
+      if (writeGate.state !== "allow") {
+        recordGateDecision(ctx.onGateDecision, "edit_file", writeGate);
+        return {
+          ok: false,
+          output:
+            writeGate.state === "indeterminate"
+              ? formatGateError(writeGate)
+              : `ERROR: ${writeGate.reason}`,
+          meta: { failureCategory: "guard_rejected" },
+        };
       }
 
       let original: string;

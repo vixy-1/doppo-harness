@@ -7,6 +7,10 @@ import { sanitizeJsonSchemaForGemini } from "../core/model-adapter.js";
 import type { BashApprovalMode } from "./safety/bash-approval.js";
 import type { BackgroundProcessManager } from "./background-process.js";
 import type { ToolExecutionMeta } from "../observability/adaptive-metrics.js";
+import {
+  recordGateDecision,
+  type OnGateDecisionFn,
+} from "./safety/pre-tool-gate.js";
 
 export interface BashApprovalRequest {
   command: string;
@@ -43,6 +47,8 @@ export interface ToolContext {
   doppoHome?: string;
   /** Per-run manager for background shell processes (auto-cleaned on run end). */
   backgroundProcesses?: BackgroundProcessManager;
+  /** Optional observer for structured 3-value pre-tool gate decisions. */
+  onGateDecision?: OnGateDecisionFn;
 }
 
 export interface ToolExecutionResult {
@@ -190,13 +196,27 @@ export class ToolRegistry {
   ): Promise<ToolExecutionResult> {
     const t = this.tools.get(name);
     if (!t) {
+      recordGateDecision(ctx.onGateDecision, name, {
+        state: "deny",
+        gate: "tool_lookup",
+        code: "unknown_tool",
+        reason: `unknown tool: ${name}`,
+      });
       return { ok: false, output: `ERROR: unknown tool: ${name}` };
     }
     let parsedInput: unknown = rawArgs;
     if (typeof rawArgs === "string") {
       try {
         parsedInput = JSON.parse(rawArgs);
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        recordGateDecision(ctx.onGateDecision, name, {
+          state: "indeterminate",
+          gate: "tool_args",
+          code: "invalid_json",
+          reason: "invalid JSON arguments",
+          error: msg,
+        });
         return { ok: false, output: "ERROR: invalid JSON arguments" };
       }
     }
@@ -205,12 +225,25 @@ export class ToolRegistry {
       const issues = validated.error.issues
         .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
         .join("; ");
+      recordGateDecision(ctx.onGateDecision, name, {
+        state: "deny",
+        gate: "tool_args",
+        code: "schema_validation_failed",
+        reason: issues,
+      });
       return { ok: false, output: `ERROR: invalid arguments: ${issues}` };
     }
     try {
       return await t.execute(validated.data, ctx);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      recordGateDecision(ctx.onGateDecision, name, {
+        state: "indeterminate",
+        gate: "tool_execute",
+        code: "unhandled_exception",
+        reason: `tool execution failed: ${name}`,
+        error: msg,
+      });
       return { ok: false, output: `ERROR: ${msg}` };
     }
   }

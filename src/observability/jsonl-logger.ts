@@ -102,6 +102,17 @@ export type LogEntry = { subagentId?: string } & (
       durationMs?: number;
     }
   | {
+      type: "gate_decision";
+      timestamp: string;
+      turn: number;
+      toolName: string;
+      gate: string;
+      state: "allow" | "deny" | "indeterminate";
+      code?: string;
+      reason?: string;
+      error?: string;
+    }
+  | {
       type: "session_end";
       timestamp: string;
       reason:

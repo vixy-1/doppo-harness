@@ -2,26 +2,40 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   validateVerificationCommand,
   verifyEditedFileUnchanged,
 } from "../src/core/decision-reuse.js";
 import { Session } from "../src/core/session.js";
+import { BackgroundProcessManager } from "../src/tools/background-process.js";
+import { createBashTool } from "../src/tools/bash.js";
 import { createEditFileTool } from "../src/tools/edit-file.js";
 import { createEditRangeTool } from "../src/tools/edit-range.js";
 import { extractFileOutline } from "../src/tools/file-outline.js";
 import { createGrepSearchTool } from "../src/tools/grep-search.js";
 import { createReadFileTool } from "../src/tools/read-file.js";
+import { ToolRegistry, type BashApprovalDecision } from "../src/tools/registry.js";
+import { createRepoOverviewTool } from "../src/tools/repo-overview.js";
+import { createGoToDefinitionTool } from "../src/tools/ts-symbols.js";
 import { createWriteFileTool } from "../src/tools/write-file.js";
-import { classifyBashCommand } from "../src/tools/safety/bash-approval.js";
+import { createBackup } from "../src/tools/safety/backup.js";
+import {
+  classifyBashCommand,
+  needsBashApproval,
+  type BashApprovalMode,
+} from "../src/tools/safety/bash-approval.js";
 import {
   __resetDiagnosticsCaches,
   getTypeScriptDiagnostics,
 } from "../src/tools/safety/diagnostics.js";
+import type { GateDecisionRecord } from "../src/tools/safety/pre-tool-gate.js";
 import { resolveReadablePathWithRoot } from "../src/tools/safety/read-paths.js";
 import { applySearchReplace } from "../src/tools/safety/search-replace.js";
 import {
+  evaluateReadGate,
+  evaluateWriteGate,
   readBlockedReason,
   writeBlockedReason,
 } from "../src/tools/safety/sensitive-paths.js";
@@ -717,7 +731,7 @@ describe("guarded decision reuse safety gates", () => {
       ["node missing-script.mjs", "command_not_allowlisted"],
       ["node ..\\outside.mjs", "command_not_allowlisted"],
       ["npx eslint .env", "command_not_allowlisted"],
-      ["npm test \"unclosed", "command_not_allowlisted"],
+      ["npm test \"unclosed", "command_dangerous"],
       ["rm -rf node_modules", "command_dangerous"],
     ];
     for (const [cmd, expectedReason] of rejected) {
@@ -1161,5 +1175,444 @@ describe("verified selection (edit_range) strict safety & matching", () => {
     expect(normalizeReplacementLines("")).toEqual([]);
     const noTrail = splitFileLines("only");
     expect(joinFileLines(noTrail, [])).toBe("");
+  });
+});
+
+describe("pre-tool gate 3-value fail-closed behavior", () => {
+  let rootDir: string;
+
+  beforeEach(() => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-gate-3val-"));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it("denies bash on handler missing, exception, timeout, malformed response, and invalid mode", async () => {
+    const bash = createBashTool();
+    const events: GateDecisionRecord[] = [];
+    const baseCtx = {
+      rootDir,
+      session: new Session(),
+      abortSignal: new AbortController().signal,
+      bashApprovalMode: "always" as const,
+      onGateDecision: (rec: GateDecisionRecord) => {
+        events.push(rec);
+      },
+    };
+    const marker = path.join(rootDir, "should-not-exist.txt");
+    const cmd = `echo pwn > "${marker}"`;
+
+    // 1. Missing handler -> indeterminate deny
+    const missing = await bash.execute({ command: cmd }, baseCtx);
+    expect(missing.ok).toBe(false);
+    expect(missing.output).toContain("gate:indeterminate:bash_approval:handler_missing");
+    expect(events.at(-1)?.state).toBe("indeterminate");
+    expect(events.at(-1)?.code).toBe("handler_missing");
+
+    // 2. Handler exception -> indeterminate deny
+    const thrown = await bash.execute(
+      { command: cmd },
+      {
+        ...baseCtx,
+        requestBashApproval: async () => {
+          throw new Error("approval backend crashed");
+        },
+      },
+    );
+    expect(thrown.ok).toBe(false);
+    expect(thrown.output).toContain("gate:indeterminate:bash_approval:handler_error");
+    expect(thrown.output).toContain("approval backend crashed");
+    expect(events.at(-1)?.state).toBe("indeterminate");
+    expect(events.at(-1)?.code).toBe("handler_error");
+
+    // 3. Approval timeout -> indeterminate deny
+    const timedOut = await bash.execute(
+      { command: cmd },
+      {
+        ...baseCtx,
+        requestBashApproval: async () => ({
+          approved: false,
+          timedOut: true,
+          reason: "承認待ちがタイムアウトしました",
+        }),
+      },
+    );
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.output).toContain("gate:indeterminate:bash_approval:approval_timeout");
+    expect(events.at(-1)?.state).toBe("indeterminate");
+    expect(events.at(-1)?.code).toBe("approval_timeout");
+
+    // 3b. Contradictory timeout + approved -> still indeterminate deny
+    const contradictoryTimeout = await bash.execute(
+      { command: cmd },
+      {
+        ...baseCtx,
+        requestBashApproval: async () => ({
+          approved: true,
+          timedOut: true,
+          reason: "stale approval after timeout",
+        }),
+      },
+    );
+    expect(contradictoryTimeout.ok).toBe(false);
+    expect(contradictoryTimeout.output).toContain(
+      "gate:indeterminate:bash_approval:approval_timeout",
+    );
+    expect(events.at(-1)?.state).toBe("indeterminate");
+    expect(events.at(-1)?.code).toBe("approval_timeout");
+
+    // 4. Malformed responses (including truthy non-boolean!) -> indeterminate deny
+    const malformedPayloads: unknown[] = [
+      { approved: "yes" },
+      { approved: 1 },
+      { approved: true, extra: "unexpected" },
+      null,
+      undefined,
+    ];
+    for (const payload of malformedPayloads) {
+      const res = await bash.execute(
+        { command: cmd },
+        {
+          ...baseCtx,
+          requestBashApproval: async () => payload as BashApprovalDecision,
+        },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.output).toContain("gate:indeterminate:bash_approval:malformed_decision");
+      expect(events.at(-1)?.state).toBe("indeterminate");
+      expect(events.at(-1)?.code).toBe("malformed_decision");
+    }
+
+    // 5. Invalid runtime bashApprovalMode -> indeterminate deny without calling handler
+    let handlerCalled = false;
+    const badModeRes = await bash.execute(
+      { command: "echo safe" },
+      {
+        ...baseCtx,
+        bashApprovalMode: "bogus" as BashApprovalMode,
+        requestBashApproval: async () => {
+          handlerCalled = true;
+          return { approved: true };
+        },
+      },
+    );
+    expect(badModeRes.ok).toBe(false);
+    expect(handlerCalled).toBe(false);
+    expect(badModeRes.output).toContain("gate:indeterminate:bash_approval:invalid_mode");
+    expect(events.at(-1)?.state).toBe("indeterminate");
+    expect(events.at(-1)?.code).toBe("invalid_mode");
+
+    // 6. Explicit user denial -> deny (distinct from indeterminate)
+    const denied = await bash.execute(
+      { command: cmd },
+      {
+        ...baseCtx,
+        requestBashApproval: async () => ({ approved: false, reason: "user declined" }),
+      },
+    );
+    expect(denied.ok).toBe(false);
+    expect(denied.output).toContain("bash approval denied: user declined");
+    expect(events.at(-1)?.state).toBe("deny");
+    expect(events.at(-1)?.code).toBe("user_denied");
+
+    expect(fs.existsSync(marker)).toBe(false);
+
+    // 7. Normal allow path still works identically
+    const allowed = await bash.execute(
+      { command: "echo ok" },
+      {
+        ...baseCtx,
+        requestBashApproval: async () => ({ approved: true }),
+      },
+    );
+    expect(allowed.ok).toBe(true);
+    expect(allowed.output).toContain("ok");
+    expect(events.at(-1)?.state).toBe("allow");
+  });
+
+  it("blocks background process start when approval handler crashes or returns malformed payload", async () => {
+    const manager = new BackgroundProcessManager();
+    const events: GateDecisionRecord[] = [];
+    const malformed = await manager.start(
+      "echo nope",
+      {
+        rootDir,
+        session: new Session(),
+        abortSignal: new AbortController().signal,
+        bashApprovalMode: "always",
+        requestBashApproval: async () => ({ approved: "yes" }) as unknown as BashApprovalDecision,
+        onGateDecision: (rec) => events.push(rec),
+      },
+      200,
+    );
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.error).toContain("gate:indeterminate:bash_approval:malformed_decision");
+    }
+    expect(manager.countRunning()).toBe(0);
+    expect(events.at(-1)?.state).toBe("indeterminate");
+  });
+
+  it("fails closed as indeterminate when path resolution hits EACCES/ELOOP", () => {
+    const filePath = path.join(rootDir, "normal.txt");
+    fs.writeFileSync(filePath, "hello", "utf8");
+
+    // Normal paths stay allowed
+    expect(evaluateReadGate(filePath, rootDir).state).toBe("allow");
+    expect(evaluateWriteGate(filePath, rootDir).state).toBe("allow");
+    // Missing file (ENOENT) stays allowed for non-sensitive names
+    const newPath = path.join(rootDir, "new-file.txt");
+    expect(evaluateWriteGate(newPath, rootDir).state).toBe("allow");
+
+    // Sensitive path stays deny
+    const envPath = path.join(rootDir, ".env");
+    expect(evaluateReadGate(envPath, rootDir).state).toBe("deny");
+    expect(evaluateWriteGate(envPath, rootDir).state).toBe("deny");
+
+    // Simulate EACCES during lstatSync -> MUST NOT downgrade to allow
+    vi.spyOn(fs, "lstatSync").mockImplementation(() => {
+      const err = new Error("permission denied") as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+
+    const readGate = evaluateReadGate(filePath, rootDir);
+    const writeGate = evaluateWriteGate(filePath, rootDir);
+    expect(readGate.state).toBe("indeterminate");
+    expect(writeGate.state).toBe("indeterminate");
+    expect(readBlockedReason(filePath, rootDir)).toContain("gate:indeterminate:sensitive_read");
+    expect(writeBlockedReason(filePath, rootDir)).toContain("gate:indeterminate:sensitive_write");
+  });
+
+  it("fails closed in write_file when existence check fails with non-ENOENT error", async () => {
+    const target = path.join(rootDir, "existing.txt");
+    fs.writeFileSync(target, "original", "utf8");
+    const events: GateDecisionRecord[] = [];
+    const writeTool = createWriteFileTool();
+
+    const accessSpy = vi
+      .spyOn(fs.promises, "access")
+      .mockRejectedValue(
+        Object.assign(new Error("permission denied"), { code: "EACCES" }),
+      );
+
+    const res = await writeTool.execute(
+      { path: "existing.txt", content: "overwritten" },
+      {
+        rootDir,
+        session: new Session(),
+        abortSignal: new AbortController().signal,
+        onGateDecision: (rec) => events.push(rec),
+      },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("gate:indeterminate:read_before_write:existence_check_failed");
+    expect(fs.readFileSync(target, "utf8")).toBe("original");
+    expect(events.at(-1)?.state).toBe("indeterminate");
+
+    // Restore and confirm normal new-file creation still works
+    accessSpy.mockRestore();
+    const created = await writeTool.execute(
+      { path: "brand-new.txt", content: "fresh" },
+      {
+        rootDir,
+        session: new Session(),
+        abortSignal: new AbortController().signal,
+      },
+    );
+    expect(created.ok).toBe(true);
+    expect(fs.readFileSync(path.join(rootDir, "brand-new.txt"), "utf8")).toBe("fresh");
+  });
+
+  it("logs deny/indeterminate in ToolRegistry.execute for unknown tool, bad JSON, schema error, and throw", async () => {
+    const registry = new ToolRegistry();
+    let executed = false;
+    registry.register({
+      name: "echo_tool",
+      description: "test tool",
+      inputSchema: z.object({ msg: z.string().min(1) }),
+      async execute(args) {
+        if (args.msg === "boom") {
+          throw new Error("boom error");
+        }
+        executed = true;
+        return { ok: true, output: args.msg };
+      },
+    });
+    const events: GateDecisionRecord[] = [];
+    const ctx = {
+      rootDir,
+      session: new Session(),
+      abortSignal: new AbortController().signal,
+      onGateDecision: (rec: GateDecisionRecord) => events.push(rec),
+    };
+
+    expect((await registry.execute("missing", "{}", ctx)).ok).toBe(false);
+    expect(events.at(-1)).toMatchObject({ state: "deny", gate: "tool_lookup", code: "unknown_tool" });
+
+    expect((await registry.execute("echo_tool", "{bad json", ctx)).ok).toBe(false);
+    expect(events.at(-1)).toMatchObject({ state: "indeterminate", gate: "tool_args", code: "invalid_json" });
+
+    expect((await registry.execute("echo_tool", { msg: "" }, ctx)).ok).toBe(false);
+    expect(events.at(-1)).toMatchObject({ state: "deny", gate: "tool_args", code: "schema_validation_failed" });
+    expect(executed).toBe(false);
+
+    expect((await registry.execute("echo_tool", { msg: "boom" }, ctx)).ok).toBe(false);
+    expect(events.at(-1)).toMatchObject({ state: "indeterminate", gate: "tool_execute", code: "unhandled_exception" });
+
+    const ok = await registry.execute("echo_tool", { msg: "hi" }, ctx);
+    expect(ok).toEqual({ ok: true, output: "hi" });
+    expect(executed).toBe(true);
+  });
+
+  it("omits sensitive files from repo_overview and fails closed on invalid mode in decision-reuse", async () => {
+    fs.writeFileSync(path.join(rootDir, ".env"), "SECRET=123\n", "utf8");
+    fs.writeFileSync(
+      path.join(rootDir, "harness-config.json"),
+      '{"api_key":"secret"}',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(rootDir, "index.ts"),
+      "export const hello = 1;\n",
+      "utf8",
+    );
+
+    const overview = createRepoOverviewTool();
+    const res = await overview.execute(
+      {},
+      {
+        rootDir,
+        session: new Session(),
+        abortSignal: new AbortController().signal,
+      },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain("index.ts");
+    expect(res.output).not.toContain(".env");
+    expect(res.output).not.toContain("harness-config.json");
+
+    // `/add-dir` pointing directly into `<extraDir>/.git` must also be refused
+    const extraDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-extra-dir-"));
+    try {
+      const extraGitDir = path.join(extraDir, ".git");
+      fs.mkdirSync(extraGitDir, { recursive: true });
+      fs.writeFileSync(path.join(extraGitDir, "config"), "[core]\n", "utf8");
+      const extraSession = new Session();
+      extraSession.setExtraDirs([extraDir]);
+      const extraEvents: GateDecisionRecord[] = [];
+      const extraRes = await overview.execute(
+        { path: extraGitDir },
+        {
+          rootDir,
+          session: extraSession,
+          abortSignal: new AbortController().signal,
+          onGateDecision: (rec) => extraEvents.push(rec),
+        },
+      );
+      expect(extraRes.ok).toBe(false);
+      expect(extraRes.output).toContain("保護されたディレクトリ");
+      expect(extraEvents.at(-1)?.state).toBe("deny");
+    } finally {
+      fs.rmSync(extraDir, { recursive: true, force: true });
+    }
+
+    // Invalid runtime bashApprovalMode fails closed in both needsBashApproval and validateVerificationCommand
+    const check = needsBashApproval(
+      "invalid" as BashApprovalMode,
+      "npm test",
+      rootDir,
+    );
+    expect(check.required).toBe(true);
+    expect(check.indeterminate?.code).toBe("invalid_mode");
+
+    const reused = await validateVerificationCommand("npm test", rootDir, {
+      bashApprovalMode: "invalid" as BashApprovalMode,
+    });
+    expect(reused.ok).toBe(false);
+    if (!reused.ok) {
+      expect(reused.reason).toBe("gate_indeterminate");
+    }
+  });
+
+  it("handles quoted separators, unclosed quotes, symlink link-sources, symlinked backups, and sensitive ts-symbols", async () => {
+    // 1. Quote-aware splitSegments catches outside-root paths containing `|` / `;`, and unclosed quotes fail closed.
+    expect(
+      classifyBashCommand('echo x > "/tmp/a|b"', rootDir, { platform: "linux" })
+        .dangerous,
+    ).toBe(true);
+    expect(
+      classifyBashCommand('Set-Content -Path "C:\\tmp\\a|b" -Value hi', "C:\\doppo-root", {
+        platform: "win32",
+      }).dangerous,
+    ).toBe(true);
+    expect(
+      classifyBashCommand('echo "unclosed', rootDir, { platform: "linux" })
+        .dangerous,
+    ).toBe(true);
+
+    // 2. Symlink pointing outside root as `ln -s` source is flagged dangerous via realpath check.
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-outside-"));
+    try {
+      const escapeLink = path.join(rootDir, "escape-link");
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(
+          outsideDir,
+          escapeLink,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        symlinkCreated = true;
+      } catch {
+        // Skip only if OS disallows creating symlinks/junctions in this environment
+      }
+      if (symlinkCreated) {
+        expect(
+          classifyBashCommand("ln -s escape-link second-link", rootDir, {
+            platform: "linux",
+          }).dangerous,
+        ).toBe(true);
+
+        // 3. Symlinked/junction `.harness-backups` must be refused by createBackup.
+        const backupRoot = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-bak-root-"));
+        try {
+          const bakDir = path.join(backupRoot, ".harness-backups");
+          fs.symlinkSync(
+            outsideDir,
+            bakDir,
+            process.platform === "win32" ? "junction" : "dir",
+          );
+          const srcFile = path.join(backupRoot, "a.txt");
+          fs.writeFileSync(srcFile, "secret", "utf8");
+          await expect(createBackup(srcFile, backupRoot)).rejects.toThrow(
+            /backup path blocked/,
+          );
+        } finally {
+          fs.rmSync(backupRoot, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // 4. `go_to_definition` refuses sensitive `.doppo/*.ts` BEFORE reading line count / parsing.
+    const doppoDir = path.join(rootDir, ".doppo");
+    fs.mkdirSync(doppoDir, { recursive: true });
+    fs.writeFileSync(path.join(doppoDir, "secret.ts"), "export const k = 1;\n", "utf8");
+    const gotoDef = createGoToDefinitionTool();
+    const defRes = await gotoDef.execute(
+      { path: ".doppo/secret.ts", line: 999 },
+      {
+        rootDir,
+        session: new Session(),
+        abortSignal: new AbortController().signal,
+      },
+    );
+    expect(defRes.ok).toBe(false);
+    expect(defRes.output).toContain("保護されたディレクトリ");
+    expect(defRes.output).not.toContain("out of range");
   });
 });

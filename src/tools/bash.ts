@@ -4,6 +4,11 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { needsBashApproval } from "./safety/bash-approval.js";
 import { buildSafeChildEnv } from "./safety/env-filter.js";
+import {
+  evaluateBashApprovalDecision,
+  formatGateError,
+  recordGateDecision,
+} from "./safety/pre-tool-gate.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
 export const BASH_DEFAULT_TIMEOUT_MS = 30_000;
@@ -197,35 +202,46 @@ export function createBashTool(
         },
       );
 
+      if (approvalCheck.indeterminate) {
+        const indDecision = {
+          state: "indeterminate" as const,
+          gate: "bash_approval",
+          code: approvalCheck.indeterminate.code,
+          reason: approvalCheck.indeterminate.reason,
+          ...(approvalCheck.indeterminate.error !== undefined
+            ? { error: approvalCheck.indeterminate.error }
+            : {}),
+        };
+        recordGateDecision(ctx.onGateDecision, "bash", indDecision);
+        return {
+          ok: false,
+          output: [
+            `${formatGateError(indDecision)} (bash approval denied)`,
+            `対象理由: ${approvalCheck.reasons.join(" / ")}`,
+            "同じ操作を言い換えて回避せず、ユーザーに方針を確認するか安全な代替手段を使用してください。",
+          ].join("\n"),
+        };
+      }
+
       if (approvalCheck.required) {
-        if (!ctx.requestBashApproval) {
+        const decision = await evaluateBashApprovalDecision(
+          ctx,
+          "bash",
+          args.command,
+          approvalCheck.reasons,
+        );
+        if (decision.state !== "allow") {
+          if (decision.state === "deny" && decision.code === "aborted") {
+            return { ok: false, output: "ERROR: bash: aborted by stop signal" };
+          }
+          const header =
+            decision.state === "indeterminate"
+              ? `${formatGateError(decision)} (bash approval denied)`
+              : `ERROR: bash approval denied: ${decision.reason}`;
           return {
             ok: false,
             output: [
-              "ERROR: bash approval denied: 承認ハンドラが利用できないため実行を拒否しました。",
-              `理由: ${approvalCheck.reasons.join(" / ")}`,
-              "別のコマンドへ言い換えて回避せず、ユーザーに確認するか安全な代替手段を使用してください。",
-            ].join("\n"),
-          };
-        }
-
-        const decision = await ctx.requestBashApproval({
-          command: args.command,
-          reasons: approvalCheck.reasons,
-        });
-
-        if (ctx.abortSignal.aborted) {
-          return { ok: false, output: "ERROR: bash: aborted by stop signal" };
-        }
-
-        if (!decision.approved) {
-          const detail = decision.timedOut
-            ? "承認待ちがタイムアウトしました"
-            : decision.reason?.trim() || "ユーザーにより拒否されました";
-          return {
-            ok: false,
-            output: [
-              `ERROR: bash approval denied: ${detail}`,
+              header,
               `対象理由: ${approvalCheck.reasons.join(" / ")}`,
               "同じ操作を言い換えて回避せず、ユーザーに方針を確認するか安全な代替手段を使用してください。",
             ].join("\n"),

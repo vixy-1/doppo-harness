@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
-import { readBlockedReason } from "./safety/sensitive-paths.js";
+import { evaluateReadGate } from "./safety/sensitive-paths.js";
+import { formatGateError, recordGateDecision } from "./safety/pre-tool-gate.js";
 
 const DEFAULT_MAX_LINES = 2000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -40,9 +41,16 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
         args.path,
       );
 
-      const blocked = readBlockedReason(src, matchedRoot);
-      if (blocked) {
-        return { ok: false, output: `ERROR: ${blocked}` };
+      const readGate = evaluateReadGate(src, matchedRoot);
+      if (readGate.state !== "allow") {
+        recordGateDecision(ctx.onGateDecision, "read_file", readGate);
+        return {
+          ok: false,
+          output:
+            readGate.state === "indeterminate"
+              ? formatGateError(readGate)
+              : `ERROR: ${readGate.reason}`,
+        };
       }
 
       const stat = await fs.stat(src);

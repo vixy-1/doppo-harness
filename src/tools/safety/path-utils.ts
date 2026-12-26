@@ -46,8 +46,16 @@ export function resolveRealPathThroughLinks(
   let current = parsed.root;
   try {
     current = fs.realpathSync(current);
-  } catch {
-    // Keep parsed.root if realpath is unavailable on the root itself.
+  } catch (err) {
+    // Only tolerate ENOENT on the root itself; permission/loop/IO errors must
+    // fail closed so callers cannot fall back to lexical-only checks.
+    const code =
+      typeof err === "object" && err !== null
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code !== "ENOENT") {
+      throw err;
+    }
   }
 
   for (let i = 0; i < segments.length; i++) {
@@ -56,9 +64,18 @@ export function resolveRealPathThroughLinks(
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(candidate);
-    } catch {
-      // `candidate` does not exist yet, so nothing below it can be a symlink.
-      return path.join(current, ...segments.slice(i));
+    } catch (err) {
+      const code =
+        typeof err === "object" && err !== null
+          ? (err as { code?: unknown }).code
+          : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        // `candidate` does not exist yet (or parent is a non-symlink file),
+        // so nothing below it can be a symlink.
+        return path.join(current, ...segments.slice(i));
+      }
+      // Fail closed on EACCES, EPERM, ELOOP, EIO, etc.
+      throw err;
     }
     if (stat.isSymbolicLink()) {
       if (remainingHops <= 0) {
@@ -78,8 +95,15 @@ export function resolveRealPathThroughLinks(
     }
     try {
       current = fs.realpathSync(candidate);
-    } catch {
-      current = candidate;
+    } catch (err) {
+      const code =
+        typeof err === "object" && err !== null
+          ? (err as { code?: unknown }).code
+          : undefined;
+      if (code === "ENOENT") {
+        return path.join(current, ...segments.slice(i));
+      }
+      throw err;
     }
   }
 

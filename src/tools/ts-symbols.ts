@@ -190,7 +190,6 @@ class WorkspaceLanguageServiceHost implements tsTypes.LanguageServiceHost {
     string,
     { absPath: string; version: string; text: string }
   >();
-  private readonly safePathCache = new Map<string, string | null>();
 
   constructor(
     private readonly ts: TsModule,
@@ -201,19 +200,15 @@ class WorkspaceLanguageServiceHost implements tsTypes.LanguageServiceHost {
   }
 
   private safePath(fileName: string): string | null {
-    const key = normalizeFsPath(fileName);
-    if (this.safePathCache.has(key)) {
-      return this.safePathCache.get(key) ?? null;
-    }
-    let safe: string | null = null;
+    // Deliberately never memoize safe-path resolution: a symlink created or
+    // repointed after an earlier call must be re-validated immediately.
     try {
       const resolved = resolveSafePath(this.rootDir, fileName);
-      if (isWithinRoot(this.rootDir, resolved)) safe = resolved;
+      if (isWithinRoot(this.rootDir, resolved)) return resolved;
     } catch {
-      safe = null;
+      return null;
     }
-    this.safePathCache.set(key, safe);
-    return safe;
+    return null;
   }
 
   private readText(
@@ -221,6 +216,7 @@ class WorkspaceLanguageServiceHost implements tsTypes.LanguageServiceHost {
   ): { absPath: string; version: string; text: string } | null {
     const safe = this.safePath(fileName);
     if (!safe) return null;
+    if (readBlockedReason(safe, this.rootDir)) return null;
     let stat: fs.Stats;
     try {
       stat = fs.statSync(safe);
@@ -262,7 +258,6 @@ class WorkspaceLanguageServiceHost implements tsTypes.LanguageServiceHost {
       if (keys.has(key)) continue;
       this.filePaths.delete(key);
       this.readCache.delete(key);
-      this.safePathCache.delete(key);
     }
     for (const fileName of files) {
       this.addFile(fileName);
@@ -448,11 +443,15 @@ type FileInfoLoader = (
   relPath: string,
 ) => FileInfo | null;
 
-function createFileInfoLoader(): FileInfoLoader {
+function createFileInfoLoader(rootDir: string): FileInfoLoader {
   const cache = new Map<string, FileInfo | null>();
   return (absPath, relPath) => {
     const key = normalizeFsPath(absPath);
     if (cache.has(key)) return cache.get(key) ?? null;
+    if (readBlockedReason(absPath, rootDir)) {
+      cache.set(key, null);
+      return null;
+    }
     // Enforce the size cap BEFORE readFileSync so a huge file referenced by
     // the TS service can never be materialized into memory in full.
     try {
@@ -720,6 +719,12 @@ function prepareTarget(
       error: err instanceof Error ? err.message : String(err),
     };
   }
+  // Check sensitive paths BEFORE stat/read/language-service registration so
+  // existence, line count, or symbol info can never leak.
+  const blocked = readBlockedReason(absPath, rootDir);
+  if (blocked) {
+    return { error: blocked };
+  }
 
   let stat: fs.Stats;
   try {
@@ -836,7 +841,7 @@ export function createGoToDefinitionTool(): HarnessTool<GoToDefinitionInput> {
           };
         }
 
-        const loader = createFileInfoLoader();
+        const loader = createFileInfoLoader(ctx.rootDir);
         const seen = new Map<string, DefinitionEntry>();
         for (const def of rawDefinitions) {
           const location = workspaceRelative(ctx.rootDir, def.fileName);
@@ -939,7 +944,7 @@ export function createFindReferencesTool(): HarnessTool<FindReferencesInput> {
           };
         }
 
-        const loader = createFileInfoLoader();
+        const loader = createFileInfoLoader(ctx.rootDir);
         const seen = new Map<string, ReferenceEntry>();
         const addLocation = (
           fileName: string,

@@ -5,6 +5,11 @@ import { z } from "zod";
 import { buildChildEnv, capOutput } from "./bash.js";
 import type { HarnessTool, ToolContext } from "./registry.js";
 import { needsBashApproval } from "./safety/bash-approval.js";
+import {
+  evaluateBashApprovalDecision,
+  formatGateError,
+  recordGateDecision,
+} from "./safety/pre-tool-gate.js";
 
 const MAX_CONCURRENT_PROCESSES = 5;
 const MAX_BUFFER_CHARS = 32_000;
@@ -132,27 +137,40 @@ export class BackgroundProcessManager {
         ...(ctx.extraDirs ? { extraDirs: [...ctx.extraDirs] } : {}),
         ...(ctx.doppoHome !== undefined ? { doppoHome: ctx.doppoHome } : {}),
       });
+      if (approvalCheck.indeterminate) {
+        const indDecision = {
+          state: "indeterminate" as const,
+          gate: "bash_approval",
+          code: approvalCheck.indeterminate.code,
+          reason: approvalCheck.indeterminate.reason,
+          ...(approvalCheck.indeterminate.error !== undefined
+            ? { error: approvalCheck.indeterminate.error }
+            : {}),
+        };
+        recordGateDecision(ctx.onGateDecision, "start_background_process", indDecision);
+        return {
+          ok: false,
+          error: `${formatGateError(indDecision)} (bash approval denied: ${approvalCheck.reasons.join(" / ")})`,
+        };
+      }
       if (approvalCheck.required) {
-        if (!ctx.requestBashApproval) {
-          return {
-            ok: false,
-            error: `ERROR: bash approval denied: 承認ハンドラが利用できないためバックグラウンド起動を拒否しました (${approvalCheck.reasons.join(" / ")})`,
-          };
-        }
-        const decision = await ctx.requestBashApproval({
+        const decision = await evaluateBashApprovalDecision(
+          ctx,
+          "start_background_process",
           command,
-          reasons: approvalCheck.reasons,
-        });
-        if (ctx.abortSignal.aborted) {
-          return { ok: false, error: "ERROR: background process: aborted by stop signal" };
-        }
-        if (!decision.approved) {
-          const detail = decision.timedOut
-            ? "承認待ちがタイムアウトしました"
-            : decision.reason?.trim() || "ユーザーにより拒否されました";
+          approvalCheck.reasons,
+        );
+        if (decision.state !== "allow") {
+          if (decision.state === "deny" && decision.code === "aborted") {
+            return { ok: false, error: "ERROR: background process: aborted by stop signal" };
+          }
+          const header =
+            decision.state === "indeterminate"
+              ? `${formatGateError(decision)} (bash approval denied)`
+              : `ERROR: bash approval denied: ${decision.reason}`;
           return {
             ok: false,
-            error: `ERROR: bash approval denied: ${detail} (${approvalCheck.reasons.join(" / ")})`,
+            error: `${header} (${approvalCheck.reasons.join(" / ")})`,
           };
         }
       }

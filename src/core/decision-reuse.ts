@@ -50,6 +50,7 @@ export type DecisionReuseRejectReason =
   | "command_not_allowlisted"
   | "command_dangerous"
   | "approval_required"
+  | "gate_indeterminate"
   | "circuit_breaker_tripped";
 
 export type GuardedDecisionReuseEvaluation =
@@ -73,7 +74,8 @@ export type VerificationCommandValidation =
       reason:
         | "command_not_allowlisted"
         | "command_dangerous"
-        | "approval_required";
+        | "approval_required"
+        | "gate_indeterminate";
       detail: string;
     };
 
@@ -290,7 +292,17 @@ export async function validateVerificationCommand(
   // Defense-in-depth: run the existing bash safety classifier FIRST so
   // dangerous commands are always flagged as `command_dangerous` (even if
   // `bash_approval === "never"` or shell metacharacters are also present).
-  const classification = classifyBashCommand(trimmed, rootDir, classifyOpts);
+  // Fail closed on classifier or approval-gate exceptions (`gate_indeterminate`).
+  let classification: ReturnType<typeof classifyBashCommand>;
+  try {
+    classification = classifyBashCommand(trimmed, rootDir, classifyOpts);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "gate_indeterminate",
+      detail: `bash classifier error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   if (classification.dangerous) {
     return {
       ok: false,
@@ -299,12 +311,28 @@ export async function validateVerificationCommand(
     };
   }
 
-  const approval = needsBashApproval(
-    opts.bashApprovalMode,
-    trimmed,
-    rootDir,
-    classifyOpts,
-  );
+  let approval: ReturnType<typeof needsBashApproval>;
+  try {
+    approval = needsBashApproval(
+      opts.bashApprovalMode,
+      trimmed,
+      rootDir,
+      classifyOpts,
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "gate_indeterminate",
+      detail: `bash approval check error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (approval.indeterminate) {
+    return {
+      ok: false,
+      reason: "gate_indeterminate",
+      detail: approval.indeterminate.reason,
+    };
+  }
   if (approval.required) {
     return {
       ok: false,

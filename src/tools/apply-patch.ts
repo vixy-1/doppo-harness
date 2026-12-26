@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
-import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import { evaluateWriteGate } from "./safety/sensitive-paths.js";
+import { formatGateError, recordGateDecision } from "./safety/pre-tool-gate.js";
 import {
   editReadGuardError,
   searchOccurrenceRanges,
@@ -74,11 +75,17 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
         const target = resolveSafePath(ctx.rootDir, edit.path);
         const key = normalizeFsPath(target);
 
-        const blocked = writeBlockedReason(target, ctx.rootDir);
-        if (blocked) {
+        const writeGate = evaluateWriteGate(target, ctx.rootDir);
+        if (writeGate.state !== "allow") {
+          recordGateDecision(ctx.onGateDecision, "apply_patch", writeGate);
+          const msg =
+            writeGate.state === "indeterminate"
+              ? formatGateError(writeGate)
+              : `ERROR: ${writeGate.reason}`;
           return {
             ok: false,
-            output: `ERROR: ${blocked}\n(apply_patch: no files were modified)`,
+            output: `${msg}\n(apply_patch: no files were modified)`,
+            meta: { failureCategory: "guard_rejected" },
           };
         }
 

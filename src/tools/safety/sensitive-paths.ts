@@ -1,5 +1,6 @@
 import path from "node:path";
 import { resolveRealPathThroughLinks } from "./path-utils.js";
+import { formatGateError, type GateDecision } from "./pre-tool-gate.js";
 
 /** Directories whose contents must never be written through the edit tools. */
 const WRITE_DENIED_DIRS = new Set([".git", ".harness-backups", "node_modules", ".doppo"]);
@@ -65,45 +66,65 @@ export function isEnvSecretFile(name: string): boolean {
  * honored immediately, and a cached resolution could otherwise poison every
  * later verdict for that path.
  */
-function checkLexicalAndReal(
+function checkLexicalAndRealGate(
+  gate: "sensitive_write" | "sensitive_read",
   absPath: string,
   rootDir: string,
   check: (segments: string[]) => string | null,
-): string | null {
+): GateDecision {
   const lexical = check(relSegments(rootDir, absPath));
-  if (lexical) return lexical;
+  if (lexical) {
+    return {
+      state: "deny",
+      gate,
+      code: "sensitive_path_lexical",
+      reason: lexical,
+    };
+  }
 
   let realAbs: string;
   let realRoot: string;
   try {
     realRoot = resolveRealPathThroughLinks(rootDir);
     realAbs = resolveRealPathThroughLinks(absPath);
-  } catch {
-    // Unresolvable (permissions, loop): the lexical verdict already stands.
-    return null;
+  } catch (err) {
+    // Fail closed: an unresolvable path (permissions, symlink loop, I/O error)
+    // must NEVER downgrade to "allow" via lexical-only verdict.
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      state: "indeterminate",
+      gate,
+      code: "path_resolution_failed",
+      reason: `実パスの検証に失敗したためアクセスを拒否しました: ${absPath}`,
+      error: msg,
+    };
   }
   if (
     path.resolve(realAbs) === path.resolve(absPath) &&
     path.resolve(realRoot) === path.resolve(rootDir)
   ) {
-    return null; // nothing new to learn from the real path
+    return { state: "allow", gate };
   }
-  return check(relSegments(realRoot, realAbs));
+  const realVerdict = check(relSegments(realRoot, realAbs));
+  if (realVerdict) {
+    return {
+      state: "deny",
+      gate,
+      code: "sensitive_path_resolved",
+      reason: realVerdict,
+    };
+  }
+  return { state: "allow", gate };
 }
 
 /**
- * Returns a user-facing reason when writing `absPath` must be refused, or null.
- * Blocks git internals (`.git/hooks/*` is an execution vector), the harness own
- * backup store, dependency trees, dotenv secrets, and the credential/config
- * files (`harness-config.json`, `.npmrc`, `.netrc`, `.git-credentials`,
- * `id_rsa`, `id_ed25519`) so a prompt-injected edit cannot overwrite the
- * credentials the harness itself relies on. Both the lexical path and its
- * symlink/8.3-resolved real location are checked.
+ * 3-value sensitive-path write gate (`allow` / `deny` / `indeterminate`).
+ * Fails closed whenever realpath resolution throws (EACCES, ELOOP, etc.).
  */
-export function writeBlockedReason(
+export function evaluateWriteGate(
   absPath: string,
   rootDir: string,
-): string | null {
+): GateDecision {
   const checkWrite = (segments: string[]): string | null => {
     if (segments.length === 0) return null;
     for (const part of segments) {
@@ -120,21 +141,17 @@ export function writeBlockedReason(
     }
     return null;
   };
-  return checkLexicalAndReal(absPath, rootDir, checkWrite);
+  return checkLexicalAndRealGate("sensitive_write", absPath, rootDir, checkWrite);
 }
 
 /**
- * Returns a user-facing reason when reading `absPath` must be refused, or null.
- * `.git` internals can embed remote credentials and `.env*` holds secrets, so
- * neither should ever enter the model context. Also blocks the harness config
- * (`.doppo`, `harness-config.json`), a top-level `.git` pointer file (git
- * worktrees), and common credential files. Both the lexical path and its
- * symlink/8.3-resolved real location are checked.
+ * 3-value sensitive-path read gate (`allow` / `deny` / `indeterminate`).
+ * Fails closed whenever realpath resolution throws (EACCES, ELOOP, etc.).
  */
-export function readBlockedReason(
+export function evaluateReadGate(
   absPath: string,
   rootDir: string,
-): string | null {
+): GateDecision {
   const checkRead = (segments: string[]): string | null => {
     if (segments.length === 0) return null;
     // Every segment — including the last — is checked so a top-level `.git`
@@ -153,5 +170,46 @@ export function readBlockedReason(
     }
     return null;
   };
-  return checkLexicalAndReal(absPath, rootDir, checkRead);
+  return checkLexicalAndRealGate("sensitive_read", absPath, rootDir, checkRead);
+}
+
+/**
+ * Returns a user-facing reason when writing `absPath` must be refused, or null.
+ * Blocks git internals (`.git/hooks/*` is an execution vector), the harness own
+ * backup store, dependency trees, dotenv secrets, and the credential/config
+ * files (`harness-config.json`, `.npmrc`, `.netrc`, `.git-credentials`,
+ * `id_rsa`, `id_ed25519`) so a prompt-injected edit cannot overwrite the
+ * credentials the harness itself relies on. Both the lexical path and its
+ * symlink/8.3-resolved real location are checked. Indeterminate resolution
+ * failures return a fail-closed refusal string.
+ */
+export function writeBlockedReason(
+  absPath: string,
+  rootDir: string,
+): string | null {
+  const decision = evaluateWriteGate(absPath, rootDir);
+  if (decision.state === "allow") return null;
+  return decision.state === "indeterminate"
+    ? formatGateError(decision).replace(/^ERROR:\s*/, "")
+    : decision.reason;
+}
+
+/**
+ * Returns a user-facing reason when reading `absPath` must be refused, or null.
+ * `.git` internals can embed remote credentials and `.env*` holds secrets, so
+ * neither should ever enter the model context. Also blocks the harness config
+ * (`.doppo`, `harness-config.json`), a top-level `.git` pointer file (git
+ * worktrees), and common credential files. Both the lexical path and its
+ * symlink/8.3-resolved real location are checked. Indeterminate resolution
+ * failures return a fail-closed refusal string.
+ */
+export function readBlockedReason(
+  absPath: string,
+  rootDir: string,
+): string | null {
+  const decision = evaluateReadGate(absPath, rootDir);
+  if (decision.state === "allow") return null;
+  return decision.state === "indeterminate"
+    ? formatGateError(decision).replace(/^ERROR:\s*/, "")
+    : decision.reason;
 }
