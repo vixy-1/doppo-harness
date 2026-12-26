@@ -12,7 +12,8 @@ import {
 import { buildShellSandboxInvocation } from "./safety/sandbox-runner.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
-export const BASH_DEFAULT_TIMEOUT_MS = 30_000;
+export const BASH_DEFAULT_TIMEOUT_MS = 120_000;
+export const BASH_MAX_TIMEOUT_MS = 600_000;
 export const BASH_MAX_OUTPUT_CHARS = 16_000;
 /** Per-stream buffer ceiling; well above the cap so head AND tail survive. */
 const BASH_BUFFER_CAP = BASH_MAX_OUTPUT_CHARS * 4;
@@ -35,7 +36,7 @@ function appendBounded(
 
 const BashInputSchema = z.object({
   command: z.string().trim().min(1).max(20_000),
-  timeout_ms: z.number().int().min(1_000).max(600_000).optional(),
+  timeout_ms: z.number().int().min(1_000).max(BASH_MAX_TIMEOUT_MS).optional(),
 });
 
 type BashInput = z.infer<typeof BashInputSchema>;
@@ -173,7 +174,7 @@ export function bashDescriptionForPlatform(
   platform: NodeJS.Platform = process.platform,
 ): string {
   const shellLabel = platform === "win32" ? "PowerShell" : "シェル (sh)";
-  return `${shellLabel}でビルド・テスト・git等のコマンドを1つ実行する（既定30秒、出力16000文字上限）。ファイルの読み取り・編集・検索には使わない（専用ツールを使う）。`;
+  return `${shellLabel}でビルド・テスト・git等のコマンドを1つ実行する（既定120秒、最大600秒、出力16000文字上限）。ファイルの読み取り・編集・検索には使わない（専用ツールを使う）。`;
 }
 
 export function createBashTool(
