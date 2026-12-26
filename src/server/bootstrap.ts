@@ -6,6 +6,7 @@ import type { ServerType } from "@hono/node-server";
 import { ensureRuntimeDirs, resolveRuntimePaths } from "../config/paths.js";
 import { getDefaultWorkspaceRoot } from "../core/workspace-manager.js";
 import { createHarnessApp, type HarnessState } from "./app.js";
+import { isLoopbackHostname } from "./middleware/security.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
 
 export interface StartServerOptions {
@@ -31,6 +32,8 @@ export interface StartedServer {
   url: string;
   port: number;
   hostname: string;
+  /** One-time startup code for establishing a local browser session. */
+  bootstrapCode: string;
   close: () => Promise<void>;
 }
 
@@ -138,8 +141,15 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
   const initialWorkspacePath =
     options.initialWorkspacePath?.trim() || process.cwd();
   // An empty/blank hostname would produce a broken URL and bind all interfaces;
-  // fall back to the loopback default instead.
+  // fall back to the loopback default instead, and reject non-loopback bind hosts.
   const hostname = (options.hostname ?? "").trim() || "127.0.0.1";
+  if (!isLoopbackHostname(hostname)) {
+    return Promise.reject(
+      new Error(
+        `セキュリティ上の理由により loopback アドレス (127.0.0.1 / localhost / ::1) 以外にはバインドできません: ${hostname}`,
+      ),
+    );
+  }
   const port = options.port ?? 8787;
   const reporter = options.reporter;
 
@@ -168,10 +178,13 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
     let server: ServerType;
     try {
       server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+        const baseUrl = formatServerUrl(hostname, info.port);
+        const bootstrapCode = state.auth.getBootstrapCode();
         resolve({
-          url: formatServerUrl(hostname, info.port),
+          url: baseUrl,
           port: info.port,
           hostname,
+          bootstrapCode,
           close: async () => {
             await state.shutdown();
             await new Promise<void>((done) => {

@@ -3,15 +3,84 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  // Attach the per-process API token injected into index.html to all /api/* calls
-  // so local child processes cannot mutate settings or spawn MCP servers via curl.
-  const apiToken =
-    document.querySelector('meta[name="doppo-api-token"]')?.getAttribute("content") || "";
-  if (apiToken && typeof window.fetch === "function") {
+  const CSRF_STORAGE_KEY = "doppo_csrf_token";
+
+  // Defensive hygiene: if an already-authenticated tab opens `/#code=...`,
+  // scrub the fragment immediately so the one-time code never lingers in URL history.
+  try {
+    if (
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.hash === "string" &&
+      window.location.hash.includes("code=")
+    ) {
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        history.replaceState(null, "", window.location.pathname || "/");
+      } else {
+        window.location.hash = "";
+      }
+    }
+  } catch {
+    // ignore URL scrubbing errors
+  }
+
+  // Extract a human-readable error message from either JSON `{ error }` or plain text.
+  async function readResponseError(res) {
+    try {
+      const text = await res.text();
+      if (!text) return `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+          return parsed.error.trim();
+        }
+      } catch {
+        // plain-text error body
+      }
+      return text;
+    } catch {
+      return `HTTP ${res.status}`;
+    }
+  }
+
+  // Attach the origin-scoped CSRF token (issued once by POST /api/auth/exchange
+  // and stored in exact-origin localStorage, never fetched from a cookie-only
+  // endpoint) to every same-origin /api/* call, and redirect cleanly to the
+  // auth gate on 403 (session expiry or server restart).
+  if (typeof window.fetch === "function") {
     const nativeFetch = window.fetch.bind(window);
-    window.fetch = (input, init) => {
-      // Normalize `string`, `URL`, and `Request` inputs alike so the token is
-      // attached to every same-origin /api/* call regardless of call style.
+    let reauthRedirecting = false;
+
+    const readStoredCsrfToken = () => {
+      try {
+        return window.localStorage.getItem(CSRF_STORAGE_KEY) || "";
+      } catch {
+        return "";
+      }
+    };
+
+    const clearStoredCsrfToken = () => {
+      try {
+        window.localStorage.removeItem(CSRF_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    const resolveSameOriginApiPath = (rawUrl) => {
+      if (!rawUrl || typeof location === "undefined" || !location.origin) return "";
+      try {
+        const parsed = new URL(rawUrl, location.origin);
+        if (parsed.origin !== location.origin) return "";
+        return parsed.pathname.startsWith("/api/") ? parsed.pathname : "";
+      } catch {
+        return "";
+      }
+    };
+
+    window.fetch = async (input, init) => {
+      // Normalize `string`, `URL`, and `Request` inputs alike so the CSRF token
+      // is attached to every same-origin /api/* call regardless of call style.
       let url = "";
       try {
         if (typeof input === "string") url = input;
@@ -20,29 +89,33 @@
       } catch {
         url = "";
       }
-      let isApiPath = false;
-      if (url) {
-        if (url.startsWith("/api/")) {
-          isApiPath = true;
-        } else if (
-          typeof location !== "undefined" &&
-          location.origin &&
-          url.startsWith(location.origin)
+      const apiPath = resolveSameOriginApiPath(url);
+      if (apiPath && apiPath !== "/api/auth/exchange") {
+        const token = readStoredCsrfToken();
+        const headers = new Headers(
+          init?.headers || (input instanceof Request ? input.headers : undefined),
+        );
+        if (token && !headers.has("X-Doppo-Token")) {
+          headers.set("X-Doppo-Token", token);
+        }
+        const res = await nativeFetch(input, {
+          credentials: "same-origin",
+          ...(init || {}),
+          headers,
+        });
+        if (
+          res.status === 403 &&
+          !reauthRedirecting &&
+          apiPath !== "/api/bash-approval/" &&
+          !apiPath.startsWith("/api/bash-approval/")
         ) {
-          // Absolute same-origin URL: inspect its pathname.
-          try {
-            isApiPath = new URL(url).pathname.startsWith("/api/");
-          } catch {
-            isApiPath = false;
+          reauthRedirecting = true;
+          clearStoredCsrfToken();
+          if (typeof window.location?.replace === "function") {
+            window.location.replace("/?reauth=1");
           }
         }
-      }
-      if (isApiPath) {
-        const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
-        if (!headers.has("X-Doppo-Token")) {
-          headers.set("X-Doppo-Token", apiToken);
-        }
-        return nativeFetch(input, { ...(init || {}), headers });
+        return res;
       }
       return nativeFetch(input, init);
     };
@@ -848,7 +921,7 @@
       });
       if (seq !== sessionRenderSeq) return;
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();
@@ -1817,7 +1890,7 @@
       if (!res.ok) {
         // A silent failure here strands the toggle in the wrong visual state;
         // surface it so the user knows the server kept the old mode.
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();
@@ -1827,9 +1900,18 @@
     }
   }
 
+  /** Maps each previewed staged change path -> SHA-256 content digest. */
+  const latestWorkspaceChangeDigests = new Map();
+
   function renderWorkspaceChanges(payload) {
     if (payload && payload.applyMode) renderApplyMode(payload.applyMode);
     const changes = payload && Array.isArray(payload.changes) ? payload.changes : [];
+    latestWorkspaceChangeDigests.clear();
+    for (const ch of changes) {
+      if (ch && typeof ch.path === "string" && typeof ch.digest === "string" && ch.digest) {
+        latestWorkspaceChangeDigests.set(ch.path, ch.digest);
+      }
+    }
     if (fileCountBadge) {
       fileCountBadge.textContent = String(changes.length);
       fileCountBadge.dataset.count = String(changes.length);
@@ -1945,13 +2027,27 @@
 
   async function actOnChange(action, paths) {
     try {
+      const payload = paths ? { paths } : {};
+      if (action === "accept") {
+        const targetPaths = paths
+          ? paths
+          : Array.from(latestWorkspaceChangeDigests.keys());
+        if (targetPaths.length > 0) {
+          const expectedDigests = {};
+          for (const p of targetPaths) {
+            const digest = latestWorkspaceChangeDigests.get(p);
+            if (digest) expectedDigests[p] = digest;
+          }
+          payload.expectedDigests = expectedDigests;
+        }
+      }
       const res = await fetch(`/api/workspace/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(paths ? { paths } : {}),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        reportError(new Error(await res.text()), "変更の反映");
+        reportError(new Error(await readResponseError(res)), "変更の反映");
         return;
       }
       const body = await res.json();
@@ -3517,6 +3613,7 @@
     const item = {
       id,
       command: String(ev.command || ""),
+      commandHash: typeof ev.commandHash === "string" ? ev.commandHash : "",
       reasons: Array.isArray(ev.reasons) ? ev.reasons.map((r) => String(r)) : [],
       timeoutMs: Number(ev.timeoutMs || 0),
     };
@@ -3548,10 +3645,17 @@
   async function resolveBashApproval(approved, reason) {
     if (!activeBashApproval || bashApprovalPosting) return;
     const item = activeBashApproval;
+    if (approved && !(typeof item.commandHash === "string" && item.commandHash)) {
+      showToast("コマンドの整合性ハッシュが欠落しているため承認できません", "error");
+      return;
+    }
     bashApprovalPosting = true;
     clearBashApprovalTimer();
     setBashApprovalButtonsDisabled(true);
     const body = { approved: Boolean(approved) };
+    if (typeof item.commandHash === "string" && item.commandHash) {
+      body.commandHash = item.commandHash;
+    }
     if (!approved && reason) body.reason = reason;
     try {
       const res = await fetch(`/api/bash-approval/${encodeURIComponent(item.id)}`, {
@@ -3563,7 +3667,7 @@
       // do not touch the newly-active state.
       if (activeBashApproval !== item) return;
       if (!res.ok) {
-        const errText = await res.text();
+        const errText = await readResponseError(res);
         showToast(errText, "error");
         // 404/409 means the approval already expired or was settled server-side;
         // advance past it so the modal is never permanently wedged.
@@ -4246,7 +4350,7 @@
       });
       if (fetchSeq !== modelFetchSeq) return; // endpoint changed / newer fetch owns state
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();
@@ -4298,7 +4402,7 @@
       });
       if (applySeq !== modelApplySeq) return; // superseded by a newer apply/endpoint change
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();
@@ -4432,7 +4536,7 @@
       });
       if (!r.ok) {
         if (settingsError) {
-          settingsError.textContent = await r.text();
+          settingsError.textContent = await readResponseError(r);
           settingsError.classList.remove("hidden");
         }
         return;
@@ -5600,7 +5704,7 @@
         body: JSON.stringify({ name: "playwright", enabled: nextEnabled }),
       });
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();
@@ -5734,7 +5838,7 @@
       });
       if (applySeq !== modelApplySeq) return; // superseded by a newer apply/endpoint change
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        showToast(await readResponseError(res), "error");
         return;
       }
       const body = await res.json();

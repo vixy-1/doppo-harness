@@ -37,6 +37,9 @@ const started = await startServer({ rootDir, port, hostname, reporter }).catch(
   },
 );
 console.log(`AI Harness: ${started.url}/`);
+console.log(
+  `[doppo] one-time startup code (10m, single-use): ${started.bootstrapCode}`,
+);
 
 let shuttingDown = false;
 const shutdown = (signal: string): void => {

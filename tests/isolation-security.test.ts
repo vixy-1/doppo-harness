@@ -370,12 +370,26 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
       });
       cleanups.push(() => state.shutdown());
 
+      // Authenticate via the real one-time startup code -> HttpOnly cookie + CSRF flow.
+      const exchangeRes = await app.request("http://127.0.0.1/api/auth/exchange", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: state.auth.getBootstrapCode() }),
+      });
+      expect(exchangeRes.status).toBe(200);
+      const setCookie = exchangeRes.headers.get("set-cookie") ?? "";
+      const cookiePair = setCookie.split(";")[0] ?? "";
+      const { csrfToken } = (await exchangeRes.json()) as { csrfToken: string };
+      expect(csrfToken.length).toBeGreaterThan(20);
+      const authHeaders = {
+        "content-type": "application/json",
+        cookie: cookiePair,
+        "x-doppo-token": csrfToken,
+      };
+
       const runPromise = app.request("http://127.0.0.1/api/run", {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-doppo-token": DUMMY_API_TOKEN,
-        },
+        headers: authHeaders,
         body: JSON.stringify({ text: "hold open" }),
       });
       await started;
@@ -383,10 +397,7 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
 
       const settingsRes = await app.request("http://127.0.0.1/api/settings", {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-doppo-token": DUMMY_API_TOKEN,
-        },
+        headers: authHeaders,
         body: JSON.stringify({
           endpoint_url: "https://api.openai.com/v1",
           model: "gpt-4.1-mini",
@@ -397,28 +408,19 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
 
       const applyModeRes = await app.request("http://127.0.0.1/api/workspace/apply-mode", {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-doppo-token": DUMMY_API_TOKEN,
-        },
+        headers: authHeaders,
         body: JSON.stringify({ mode: "auto" }),
       });
 
       const mcpToggleRes = await app.request("http://127.0.0.1/api/mcp/toggle", {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-doppo-token": DUMMY_API_TOKEN,
-        },
+        headers: authHeaders,
         body: JSON.stringify({ name: "playwright", enabled: true }),
       });
 
       await app.request("http://127.0.0.1/api/stop", {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-doppo-token": DUMMY_API_TOKEN,
-        },
+        headers: authHeaders,
         body: "{}",
       });
       const runRes = await runPromise;

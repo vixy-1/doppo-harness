@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   DEFAULT_MCP_SERVERS,
   applySettingsPatch,
@@ -81,6 +81,27 @@ import { fetchProviderModels } from "./provider-models.js";
 import { formatSseFrame } from "./sse.js";
 import { answerStatusQuestion } from "./status-questions.js";
 import {
+  SessionAuthManager,
+  type SessionAuthOptions,
+} from "./auth.js";
+import {
+  applySecurityHeaders,
+  getRequestPrincipalId,
+  registerSecurityMiddlewareAndAuthRoutes,
+  renderAuthGateHtml,
+} from "./middleware/security.js";
+import {
+  ApprovalBindingStore,
+  ExecutionActivityTracker,
+  computeStagedFileDigest,
+  evaluateMcpOperationPolicy,
+  evaluateSettingsSecurityPolicy,
+  evaluateWorkspaceMutationPolicy,
+  normalizeWorkspaceRelPath,
+  stricterBashApproval,
+  verifyExpectedStagedDigests,
+} from "./security-policy.js";
+import {
   ensureThemeScaffold,
   readCustomThemeCss,
   resolveThemeAsset,
@@ -120,6 +141,10 @@ export interface HarnessState {
   logsDir: string;
   /** One AbortController per running thread id; presence doubles as the run lock. */
   activeRuns: Map<string, AbortController>;
+  /** In-memory bootstrap-code and session Cookie+CSRF manager. */
+  auth: SessionAuthManager;
+  /** Unified live-activity tracker (runs, subagents, background processes). */
+  activity: ExecutionActivityTracker;
   /** Lifecycle manager for configured stdio MCP servers (Playwright enabled by default). */
   mcp: McpManager;
   /** Gracefully aborts active runs, cancels pending approvals, and closes MCP servers. */
@@ -177,13 +202,18 @@ export interface CreateHarnessAppOptions {
   /** Optional injected McpManager (useful for tests). */
   mcpManager?: McpManager;
   /**
-   * Require the per-process `X-Doppo-Token` header on `/api/*` requests so
-   * local child processes (bash curl) cannot mutate settings or spawn MCPs.
+   * Require session Cookie + CSRF authentication on `/api/*` requests so
+   * local child processes cannot mutate settings or self-approve commands.
    * Defaults to true in production and false in unit tests.
    */
   requireApiToken?: boolean;
-  /** Optional deterministic token override (tests). */
+  /**
+   * Optional explicit programmatic API token (tests/automation only).
+   * Never exposed in HTML, URLs, logs, or error bodies.
+   */
   apiToken?: string;
+  /** Optional auth lifecycle configuration (TTL, retry limits, clock injection). */
+  authOptions?: SessionAuthOptions;
   /**
    * Injection point for the provider `/models` fetch used by the connect and
    * live-model routes. Defaults to the global `fetch` (tests pass a mock).
@@ -210,10 +240,15 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   );
 
   const reporter = options.consoleReporter;
-  const apiToken = options.apiToken ?? crypto.randomBytes(24).toString("hex");
-  const requireApiToken =
+  const requireAuth =
     options.requireApiToken ??
     (options.createLlmClient === undefined && process.env.VITEST === undefined);
+  const auth = new SessionAuthManager({
+    ...options.authOptions,
+    ...(options.apiToken !== undefined
+      ? { explicitApiToken: options.apiToken }
+      : {}),
+  });
   const mcpEnabled =
     options.enableMcp ??
     (options.createLlmClient === undefined && process.env.VITEST === undefined);
@@ -229,47 +264,12 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     50,
     options.bashApprovalTimeoutMs ?? 120_000,
   );
-  interface PendingBashApproval {
-    threadId: string;
-    resolve: (decision: BashApprovalDecision) => void;
-    settled: boolean;
-    timer: ReturnType<typeof setTimeout>;
-  }
-  const pendingBashApprovals = new Map<string, PendingBashApproval>();
-  const resolvedBashApprovalIds = new Set<string>();
-  const recordResolvedApprovalId = (id: string): void => {
-    resolvedBashApprovalIds.add(id);
-    if (resolvedBashApprovalIds.size > 200) {
-      const oldest = resolvedBashApprovalIds.values().next().value;
-      if (oldest) resolvedBashApprovalIds.delete(oldest);
-    }
-  };
-  const settlePendingApproval = (
-    id: string,
-    decision: BashApprovalDecision,
-  ): boolean => {
-    const entry = pendingBashApprovals.get(id);
-    if (!entry || entry.settled) return false;
-    entry.settled = true;
-    clearTimeout(entry.timer);
-    pendingBashApprovals.delete(id);
-    recordResolvedApprovalId(id);
-    entry.resolve(decision);
-    return true;
-  };
-  const cancelPendingApprovalsForThread = (
-    threadId: string,
-    reason: string,
-  ): void => {
-    for (const [id, entry] of Array.from(pendingBashApprovals.entries())) {
-      if (entry.threadId === threadId) {
-        settlePendingApproval(id, { approved: false, reason });
-      }
-    }
-  };
+  const approvalBindings = new ApprovalBindingStore();
 
   const activeRunWaiters = new Map<string, Promise<void>>();
   const activeRuns = new Map<string, AbortController>();
+  const activeRunOwners = new Map<string, string | null>();
+  const activity = new ExecutionActivityTracker(activeRuns);
   const memoryDistillations = new Map<string, AbortController>();
   /** In-flight post-run memory distillations, awaited (bounded) on shutdown. */
   const memoryDistillationWaiters = new Map<string, Promise<void>>();
@@ -289,12 +289,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     for (const controller of memoryDistillations.values()) {
       controller.abort();
     }
-    for (const [id] of Array.from(pendingBashApprovals.entries())) {
-      settlePendingApproval(id, {
-        approved: false,
-        reason: "サーバー終了のため承認をキャンセルしました",
-      });
-    }
+    approvalBindings.cancelAll("サーバー終了のため承認をキャンセルしました");
+    auth.revokeAll();
     for (const controller of Array.from(activeRuns.values())) {
       controller.abort();
     }
@@ -332,6 +328,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     configPath: options.configPath,
     logsDir: options.logsDir,
     activeRuns,
+    auth,
+    activity,
     mcp,
     shutdown,
   };
@@ -591,7 +589,16 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         ? requested.trim()
         : state.settings.endpoint_url || DEFAULT_LOCAL_ENDPOINT;
     const endpoint = normalizeEndpointBaseUrl(raw);
-    return isHttpEndpointUrl(endpoint) ? endpoint : null;
+    if (!isHttpEndpointUrl(endpoint)) return null;
+    // Reject embedded credentials (user:pass@host) just like applySettingsPatch
+    // so /api/providers/connect cannot persist credentials in endpoint_url.
+    try {
+      const parsed = new URL(endpoint);
+      if (parsed.username || parsed.password) return null;
+    } catch {
+      return null;
+    }
+    return endpoint;
   };
 
   /**
@@ -613,157 +620,21 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     };
   };
 
-  const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-  const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
-
-  const extractHostname = (hostHeader: string): string | null => {
-    const trimmed = hostHeader.trim().toLowerCase();
-    if (!trimmed) return null;
-    if (trimmed.startsWith("[")) {
-      const end = trimmed.indexOf("]");
-      return end === -1 ? null : trimmed.slice(1, end);
-    }
-    const colon = trimmed.indexOf(":");
-    return colon === -1 ? trimmed : trimmed.slice(0, colon);
-  };
-
-  const isLoopbackUrlOrigin = (raw: string): boolean => {
-    if (!raw || raw === "null") return false;
-    try {
-      const u = new URL(raw);
-      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-      const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      return LOOPBACK_HOSTS.has(host);
-    } catch {
-      return false;
-    }
-  };
-
-  const CONTENT_SECURITY_POLICY = [
-    "default-src 'self'",
-    "script-src 'self' https://cdn.jsdelivr.net/npm/lucide@0.460.0/ https://cdn.jsdelivr.net/npm/marked@14.1.2/ https://cdn.jsdelivr.net/npm/dompurify@3.1.7/ https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/",
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/ https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com data:",
-    "img-src 'self' data: blob:",
-    "connect-src 'self'",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-  ].join("; ");
-
-  const isLoopbackRequestHost = (hostHeader: string | undefined, rawUrl: string): boolean => {
-    if (hostHeader !== undefined) {
-      const host = extractHostname(hostHeader);
-      return Boolean(host && LOOPBACK_HOSTS.has(host));
-    }
-    try {
-      const urlHost = new URL(rawUrl).hostname
-        .replace(/^\[|\]$/g, "")
-        .toLowerCase();
-      return LOOPBACK_HOSTS.has(urlHost);
-    } catch {
-      return false;
-    }
-  };
-
-  /**
-   * Loopback addresses accepted for the real TCP remote socket. `undefined`
-   * means no socket exists (Hono in-memory `app.request()` unit tests and
-   * same-process calls), which stays allowed.
-   */
-  const isLoopbackRemoteAddress = (raw: string | undefined): boolean =>
-    raw === undefined ||
-    raw === "127.0.0.1" ||
-    raw === "::1" ||
-    raw === "::ffff:127.0.0.1";
-
-  // Global DNS-rebinding Host guard + browser security headers for ALL routes
-  // (including `GET /`, which embeds the per-process API token in HTML).
-  app.use("*", async (c, next) => {
-    // The Host header is client-controlled and trivially spoofed, so when a
-    // real TCP socket is available the remote address is authoritative: a
-    // non-loopback client must never receive the token (or any API access)
-    // even with a forged `Host: 127.0.0.1`.
-    const remoteAddress = (
-      c.env as unknown as
-        | { incoming?: { socket?: { remoteAddress?: string } } }
-        | undefined
-    )?.incoming?.socket?.remoteAddress;
-    if (!isLoopbackRemoteAddress(remoteAddress)) {
-      return c.json({ error: "Forbidden: non-loopback client address" }, 403);
-    }
-    if (!isLoopbackRequestHost(c.req.header("host"), c.req.url)) {
-      return c.json({ error: "Forbidden: non-loopback Host" }, 403);
-    }
-
-    await next();
-
-    c.res.headers.set("X-Frame-Options", "DENY");
-    c.res.headers.set("X-Content-Type-Options", "nosniff");
-    c.res.headers.set("Referrer-Policy", "no-referrer");
-    c.res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
-    return c.res;
-  });
-
-  // DNS-rebinding and localhost CSRF guard for /api/*:
-  // - Reject non-loopback Origin/Referer (and null Origin) and cross-site fetches
-  // - Require Content-Type: application/json on state-changing requests so
-  //   cross-origin simple requests cannot bypass CORS preflight.
-  // - Require X-Doppo-Token on /api/* except read-only theme CSS/assets loaded
-  //   directly by <link> and CSS url(...) where browsers cannot attach headers.
-  app.use("/api/*", async (c, next) => {
-    // Browsers label cross-site requests explicitly; reject them even when a
-    // forged loopback Origin/Host would otherwise pass the checks below.
-    const fetchSite = c.req.header("sec-fetch-site");
-    if (fetchSite !== undefined && fetchSite.trim().toLowerCase() === "cross-site") {
-      return c.json({ error: "Forbidden: cross-site request" }, 403);
-    }
-
-    const origin = c.req.header("origin");
-    if (origin !== undefined) {
-      if (!isLoopbackUrlOrigin(origin)) {
-        return c.json({ error: "Forbidden: non-loopback Origin" }, 403);
-      }
-    } else {
-      const referer = c.req.header("referer");
-      if (referer !== undefined && !isLoopbackUrlOrigin(referer)) {
-        return c.json({ error: "Forbidden: non-loopback Referer" }, 403);
-      }
-    }
-
-    if (STATE_CHANGING_METHODS.has(c.req.method.toUpperCase())) {
-      const ct = c.req.header("content-type") ?? "";
-      const mediaType = ct.split(";")[0]?.trim().toLowerCase() ?? "";
-      if (mediaType !== "application/json") {
-        return c.json(
-          { error: "Unsupported Media Type: Content-Type must be application/json" },
-          415,
-        );
-      }
-    }
-
-    const isPublicThemeAsset =
-      c.req.method.toUpperCase() === "GET" &&
-      (c.req.path === "/api/theme/custom.css" ||
-        c.req.path.startsWith("/api/theme/assets/"));
-
-    if (requireApiToken && !isPublicThemeAsset) {
-      const provided = c.req.header("x-doppo-token") ?? "";
-      const expectedBuf = Buffer.from(apiToken, "utf8");
-      const providedBuf = Buffer.from(provided, "utf8");
-      if (
-        providedBuf.length !== expectedBuf.length ||
-        !crypto.timingSafeEqual(providedBuf, expectedBuf)
-      ) {
-        return c.json({ error: "Forbidden: missing or invalid API token" }, 403);
-      }
-    }
-
-    return await next();
+  // Never leak stack traces or internal errors to HTTP callers, and ensure
+  // even unhandled 500 responses include all browser security headers.
+  app.onError((err, c) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    reporter?.error?.(`HTTP handler error on ${c.req.method} ${c.req.path}: ${msg}`);
+    const res = c.json({ error: "Internal Server Error" }, 500, {
+      "Cache-Control": "no-store",
+    });
+    applySecurityHeaders(res.headers);
+    return res;
   });
 
   // Real-time request logging for the terminal (skipped for static assets).
+  // Registered before security middleware so 403/415/409 blocks are logged
+  // with method/path/status only (never query strings, headers, or secrets).
   if (reporter?.request) {
     app.use("*", async (c, next) => {
       const startedAt = Date.now();
@@ -775,17 +646,36 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     });
   }
 
+  registerSecurityMiddlewareAndAuthRoutes(app, { auth, requireAuth });
+
   app.get("/", (c) => {
+    const forceReauth = c.req.query("reauth") === "1";
+    if (
+      requireAuth &&
+      (forceReauth || !auth.getSessionFromCookie(c.req.header("cookie")))
+    ) {
+      return c.html(renderAuthGateHtml(), 200, { "Cache-Control": "no-store" });
+    }
     const file = path.join(options.uiDir, "index.html");
     if (!fs.existsSync(file)) {
       return c.text("index.html not found", 404);
     }
-    const rawHtml = fs.readFileSync(file, "utf8");
-    const tokenMeta = `<meta name="doppo-api-token" content="${apiToken}">`;
-    const html = rawHtml.includes("</head>")
-      ? rawHtml.replace("</head>", `  ${tokenMeta}\n</head>`)
-      : `${tokenMeta}\n${rawHtml}`;
+    // Never embed any API/CSRF token in HTML; authenticated browsers use the
+    // origin-isolated CSRF token issued once by POST /api/auth/exchange.
+    const html = fs.readFileSync(file, "utf8");
     return c.html(html, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.get("/auth-gate.js", (c) => {
+    const file = path.join(options.uiDir, "auth-gate.js");
+    if (!fs.existsSync(file)) {
+      return c.text("auth-gate.js not found", 404);
+    }
+    const js = fs.readFileSync(file, "utf8");
+    return c.body(js, 200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
   });
 
   app.get("/theme-init.js", (c) => {
@@ -865,6 +755,23 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     });
   });
 
+  /**
+   * Sanitizes MCP server configs for HTTP responses: never echoes raw `env`
+   * secret values back to the browser, exposing only key names when present.
+   */
+  const sanitizeMcpServersForApi = (
+    servers: Settings["mcp_servers"],
+  ) =>
+    servers.map((srv) => ({
+      name: srv.name,
+      command: srv.command,
+      args: [...srv.args],
+      enabled: srv.enabled,
+      ...(srv.env && Object.keys(srv.env).length > 0
+        ? { envKeys: Object.keys(srv.env).sort() }
+        : {}),
+    }));
+
   // Settings API
   app.get("/api/settings", (c) => {
     const s = state.settings;
@@ -887,13 +794,69 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       apply_mode: s.apply_mode,
       bash_approval: s.bash_approval,
       bash_env_allowlist: s.bash_env_allowlist,
-      mcp_servers: s.mcp_servers,
+      mcp_servers: sanitizeMcpServersForApi(s.mcp_servers),
       version: appVersion,
       has_key: resolveEffectiveApiKey(s).length > 0,
       // Never expose raw keys: only which providers have one stored.
       connected_providers: catalogSnapshot(s).connectedProviders,
     });
   });
+
+  /**
+   * Centralized, race-free settings commit gate shared by `/api/settings`,
+   * `/api/mcp/toggle`, `/api/providers/connect`, `/api/models/apply`, and
+   * `/api/workspace/apply-mode`.
+   */
+  const commitSettingsMutation = (
+    nextSettings: Settings,
+    onApplied?: (applied: Settings) => void,
+  ):
+    | { ok: true; settings: Settings }
+    | { ok: false; status: 409 | 500; error: string } => {
+    const releaseLock = activity.acquireSettingsMutation();
+    if (!releaseLock) {
+      return {
+        ok: false,
+        status: 409,
+        error: "設定変更またはエージェント起動が進行中のため、しばらく待ってから再試行してください",
+      };
+    }
+    try {
+      const verdict = evaluateSettingsSecurityPolicy(
+        state.settings,
+        nextSettings,
+        activity.snapshot(),
+      );
+      if (!verdict.allowed) {
+        return {
+          ok: false,
+          status: verdict.status ?? 409,
+          error: verdict.error ?? "エージェント実行中はセキュリティ設定を緩和できません",
+        };
+      }
+      try {
+        // Persist first: a failed write must not leave live state diverging from
+        // what is on disk (the user would keep running with unsaved settings).
+        saveSettings(state.configPath, nextSettings);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, status: 500, error: msg };
+      }
+      state.settings = nextSettings;
+      onApplied?.(nextSettings);
+      return { ok: true, settings: nextSettings };
+    } finally {
+      releaseLock();
+    }
+  };
+
+  const respondSettingsCommitError = (
+    c: Context,
+    committed: { ok: false; status: 409 | 500; error: string },
+  ) =>
+    committed.status === 409
+      ? c.json({ ok: false, error: committed.error }, 409)
+      : c.text(committed.error, committed.status);
 
   app.post("/api/settings", async (c) => {
     let body: unknown;
@@ -907,20 +870,16 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!res.ok) {
       return c.text(res.error, 400);
     }
-    try {
-      // Persist first: a failed write must not leave live state diverging from
-      // what is on disk (the user would keep running with unsaved settings).
-      saveSettings(state.configPath, res.settings);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return c.text(msg, 500);
-    }
-    state.settings = res.settings;
-    telemetry.setEnabled(
-      options.createLlmClient === undefined && state.settings.telemetry,
-    );
-    if (mcpEnabled) {
-      mcp.syncConfigs(toMcpServerConfigs(state.settings.mcp_servers));
+    const committed = commitSettingsMutation(res.settings, (applied) => {
+      telemetry.setEnabled(
+        options.createLlmClient === undefined && applied.telemetry,
+      );
+      if (mcpEnabled) {
+        mcp.syncConfigs(toMcpServerConfigs(applied.mcp_servers));
+      }
+    });
+    if (!committed.ok) {
+      return respondSettingsCommitError(c, committed);
     }
     return c.json({ ok: true });
   });
@@ -929,18 +888,22 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     return c.json({
       enabled: mcpEnabled,
       servers: mcp.getStatus(),
-      mcp_servers: state.settings.mcp_servers,
+      mcp_servers: sanitizeMcpServersForApi(state.settings.mcp_servers),
     });
   });
 
   app.post("/api/mcp/reload", (c) => {
+    const verdict = evaluateMcpOperationPolicy("reload", activity.snapshot());
+    if (!verdict.allowed) {
+      return c.json({ ok: false, error: verdict.error }, verdict.status ?? 409);
+    }
     if (mcpEnabled) {
       mcp.reloadConfigs(toMcpServerConfigs(state.settings.mcp_servers));
     }
     return c.json({
       enabled: mcpEnabled,
       servers: mcp.getStatus(),
-      mcp_servers: state.settings.mcp_servers,
+      mcp_servers: sanitizeMcpServersForApi(state.settings.mcp_servers),
     });
   });
 
@@ -956,6 +919,18 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("name は必須です", 400);
     }
     const enabled = body.enabled;
+
+    const mcpVerdict = evaluateMcpOperationPolicy(
+      enabled ? "enable" : "disable",
+      activity.snapshot(),
+      targetName,
+    );
+    if (!mcpVerdict.allowed) {
+      return c.json(
+        { ok: false, error: mcpVerdict.error },
+        mcpVerdict.status ?? 409,
+      );
+    }
 
     let found = false;
     const nextServers = state.settings.mcp_servers.map((srv) => {
@@ -981,22 +956,20 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       ...state.settings,
       mcp_servers: nextServers,
     };
-    try {
-      saveSettings(state.configPath, nextSettings);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return c.text(msg, 500);
-    }
-    state.settings = nextSettings;
-    if (mcpEnabled) {
-      mcp.syncConfigs(toMcpServerConfigs(state.settings.mcp_servers));
+    const committed = commitSettingsMutation(nextSettings, (applied) => {
+      if (mcpEnabled) {
+        mcp.syncConfigs(toMcpServerConfigs(applied.mcp_servers));
+      }
+    });
+    if (!committed.ok) {
+      return respondSettingsCommitError(c, committed);
     }
     return c.json({
       ok: true,
       name: targetName,
       enabled,
       servers: mcp.getStatus(),
-      mcp_servers: state.settings.mcp_servers,
+      mcp_servers: sanitizeMcpServersForApi(state.settings.mcp_servers),
     });
   });
 
@@ -1087,13 +1060,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       }
     }
 
-    try {
-      saveSettings(state.configPath, nextSettings);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return c.text(msg, 500);
+    const committed = commitSettingsMutation(nextSettings);
+    if (!committed.ok) {
+      return respondSettingsCommitError(c, committed);
     }
-    state.settings = nextSettings;
 
     const { catalogModels, fallbackModel } = providerModelCatalog(
       provider,
@@ -1266,13 +1236,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!res.ok) {
       return c.text(res.error, 400);
     }
-    try {
-      saveSettings(state.configPath, res.settings);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return c.text(msg, 500);
+    const committed = commitSettingsMutation(res.settings);
+    if (!committed.ok) {
+      return respondSettingsCommitError(c, committed);
     }
-    state.settings = res.settings;
     const catalog = catalogSnapshot(state.settings);
     return c.json({
       ok: true,
@@ -1321,22 +1288,55 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
   });
 
+  const ensureCallerCanControlRun = (
+    c: Context,
+    threadId: string,
+  ): Response | null => {
+    if (!state.activeRuns.has(threadId)) return null;
+    const owner = activeRunOwners.get(threadId) ?? null;
+    const caller = getRequestPrincipalId(c);
+    if (owner !== null && caller !== owner) {
+      return c.json(
+        {
+          error:
+            "Forbidden: 実行中のエージェントを開始したセッション以外からは操作できません",
+        },
+        403,
+      );
+    }
+    return null;
+  };
+
   // Threads API
   app.get("/api/threads", (c) => {
     return c.json(state.threads.listSummaries());
   });
 
   app.post("/api/threads", async (c) => {
-    // Fully unwind the previous thread's run before the session switches:
-    // a fire-and-forget abort would let the old run's final writes race the
-    // new thread's state.
-    await stopAndAwaitRun(activeThreadId());
-    const created = state.threads.createThread();
-    return c.json({
-      id: created.id,
-      title: created.title,
-      ...state.threads.listSummaries(),
-    });
+    const activeId = activeThreadId();
+    const denied = ensureCallerCanControlRun(c, activeId);
+    if (denied) return denied;
+    const releaseTransition = activity.beginThreadTransition();
+    try {
+      // Fully unwind the previous thread's run before the session switches:
+      // a fire-and-forget abort would let the old run's final writes race the
+      // new thread's state.
+      await stopAndAwaitRun(activeId);
+      if (state.activeRuns.size > 0) {
+        return c.json(
+          { error: "他の実行が進行中のためスレッドを作成できません" },
+          409,
+        );
+      }
+      const created = state.threads.createThread();
+      return c.json({
+        id: created.id,
+        title: created.title,
+        ...state.threads.listSummaries(),
+      });
+    } finally {
+      releaseTransition();
+    }
   });
 
   app.post("/api/threads/:id/select", async (c) => {
@@ -1347,12 +1347,28 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!target) {
       return c.text("スレッドが見つかりません", 404);
     }
-    if (id !== activeThreadId()) {
-      // Await the previous run's full unwind so its final writes/teardown land
-      // before the workspace/session transition to the new thread.
-      await stopAndAwaitRun(activeThreadId());
+    const activeId = activeThreadId();
+    if (id !== activeId) {
+      const denied = ensureCallerCanControlRun(c, activeId);
+      if (denied) return denied;
+      const releaseTransition = activity.beginThreadTransition();
+      try {
+        // Await the previous run's full unwind so its final writes/teardown land
+        // before the workspace/session transition to the new thread.
+        await stopAndAwaitRun(activeId);
+        if (state.activeRuns.size > 0) {
+          return c.json(
+            { error: "他の実行が進行中のためスレッドを切り替えられません" },
+            409,
+          );
+        }
+        state.threads.selectThread(id);
+      } finally {
+        releaseTransition();
+      }
+    } else {
+      state.threads.selectThread(id);
     }
-    state.threads.selectThread(id);
     return c.json(state.threads.listSummaries());
   });
 
@@ -1361,30 +1377,60 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   app.post("/api/threads/:id/fork", async (c) => {
     const id = c.req.param("id");
     const currentActiveId = activeThreadId();
-    await stopAndAwaitRun(id);
+    const deniedTarget = ensureCallerCanControlRun(c, id);
+    if (deniedTarget) return deniedTarget;
     if (currentActiveId !== id) {
-      await stopAndAwaitRun(currentActiveId);
+      const deniedActive = ensureCallerCanControlRun(c, currentActiveId);
+      if (deniedActive) return deniedActive;
     }
-    const forked = state.threads.forkThread(id);
-    if (!forked) {
-      return c.text("スレッドが見つかりません", 404);
+    const releaseTransition = activity.beginThreadTransition();
+    try {
+      await stopAndAwaitRun(id);
+      if (currentActiveId !== id) {
+        await stopAndAwaitRun(currentActiveId);
+      }
+      if (state.activeRuns.size > 0) {
+        return c.json(
+          { error: "他の実行が進行中のためスレッドをフォークできません" },
+          409,
+        );
+      }
+      const forked = state.threads.forkThread(id);
+      if (!forked) {
+        return c.text("スレッドが見つかりません", 404);
+      }
+      return c.json({
+        threadId: forked.id,
+        title: forked.title,
+        ...state.threads.listSummaries(),
+      });
+    } finally {
+      releaseTransition();
     }
-    return c.json({
-      threadId: forked.id,
-      title: forked.title,
-      ...state.threads.listSummaries(),
-    });
   });
 
   app.delete("/api/threads/:id", async (c) => {
     const id = c.req.param("id");
-    await stopAndAwaitRun(id);
-    const ok = state.threads.deleteThread(id);
-    if (!ok) {
-      return c.text("スレッドが見つかりません", 404);
+    const denied = ensureCallerCanControlRun(c, id);
+    if (denied) return denied;
+    const releaseTransition = activity.beginThreadTransition();
+    try {
+      await stopAndAwaitRun(id);
+      if (state.activeRuns.has(id)) {
+        return c.json(
+          { error: "実行中のスレッドは削除できません" },
+          409,
+        );
+      }
+      const ok = state.threads.deleteThread(id);
+      if (!ok) {
+        return c.text("スレッドが見つかりません", 404);
+      }
+      threadCheckpoints.delete(id);
+      return c.json(state.threads.listSummaries());
+    } finally {
+      releaseTransition();
     }
-    threadCheckpoints.delete(id);
-    return c.json(state.threads.listSummaries());
   });
 
   // Workspaces API
@@ -1412,10 +1458,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     // synchronous mutation: no `await` may sit between this check and the
     // workspace change, or a run started in that window would mutate a
     // workspace concurrently (TOCTOU).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     const name = typeof body.name === "string" ? body.name : "";
@@ -1433,10 +1480,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("JSON が不正です", 400);
     }
     // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     const dirPath = typeof body.path === "string" ? body.path : "";
@@ -1456,16 +1504,28 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   // Shadow staging changes (source <-> staging diff and apply/revert).
   app.get("/api/workspace/changes", (c) => {
+    const stagingDir = state.workspace.getStagingPath();
+    const rawChanges = state.workspace.getChanges();
+    const changes = stagingDir
+      ? rawChanges.map((item) => ({
+          ...item,
+          digest: computeStagedFileDigest(stagingDir, item.path),
+        }))
+      : rawChanges;
     return c.json({
       shadow: state.workspace.getShadowInfo(),
       applyMode: state.settings.apply_mode,
-      changes: state.workspace.getChanges(),
+      changes,
     });
   });
 
-  const readPaths = async (c: {
-    req: { text: () => Promise<string> };
-  }): Promise<string[] | undefined | null> => {
+  const readWorkspacePayload = async (
+    c: { req: { text: () => Promise<string> } },
+    options?: { allowExpectedDigests?: boolean },
+  ): Promise<
+    | { paths: string[] | undefined; expectedDigests?: Record<string, string> }
+    | null
+  > => {
     let raw: string;
     try {
       raw = await c.req.text();
@@ -1473,10 +1533,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return null;
     }
     const trimmed = raw.trim();
-    // An empty body (or an explicit `{}`) means "all paths"; malformed JSON
-    // must be a 400, never an accidental "apply everything" (which could
-    // write unintended files).
-    if (trimmed === "") return undefined;
+    // An empty body (or `{}`) means "all paths"; malformed JSON or unknown keys
+    // must be a 400, never an accidental "apply/reject everything".
+    if (trimmed === "") return { paths: undefined };
     let body: unknown;
     try {
       body = JSON.parse(trimmed);
@@ -1487,31 +1546,107 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return null;
     }
     const record = body as Record<string, unknown>;
-    // An object with unknown keys but no `paths` field is an invalid payload:
-    // silently treating it as "apply/reject ALL" could write unintended files.
-    if (!("paths" in record)) {
-      return Object.keys(record).length === 0 ? undefined : null;
+    const allowedKeys = options?.allowExpectedDigests
+      ? new Set(["paths", "expectedDigests"])
+      : new Set(["paths"]);
+    for (const k of Object.keys(record)) {
+      if (!allowedKeys.has(k)) return null;
     }
-    const parsedPaths = record.paths;
-    if (!Array.isArray(parsedPaths)) return null;
-    if (!parsedPaths.every((p) => typeof p === "string")) return null;
-    return parsedPaths as string[];
+    let paths: string[] | undefined;
+    if ("paths" in record) {
+      if (
+        !Array.isArray(record.paths) ||
+        !record.paths.every((p) => typeof p === "string")
+      ) {
+        return null;
+      }
+      paths = record.paths as string[];
+    }
+    let expectedDigests: Record<string, string> | undefined;
+    if (options?.allowExpectedDigests && "expectedDigests" in record) {
+      const rawDigests = record.expectedDigests;
+      if (
+        rawDigests === null ||
+        typeof rawDigests !== "object" ||
+        Array.isArray(rawDigests)
+      ) {
+        return null;
+      }
+      const entries = Object.entries(rawDigests as Record<string, unknown>);
+      if (!entries.every(([, v]) => typeof v === "string" && v.length > 0)) {
+        return null;
+      }
+      expectedDigests = Object.fromEntries(entries) as Record<string, string>;
+    }
+    return expectedDigests !== undefined ? { paths, expectedDigests } : { paths };
+  };
+
+  const readPaths = async (c: {
+    req: { text: () => Promise<string> };
+  }): Promise<string[] | undefined | null> => {
+    const parsed = await readWorkspacePayload(c, { allowExpectedDigests: false });
+    return parsed === null ? null : parsed.paths;
   };
 
   app.post("/api/workspace/accept", async (c) => {
-    const paths = await readPaths(c);
-    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
-    // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const payload = await readWorkspacePayload(c, { allowExpectedDigests: true });
+    if (payload === null) return c.text("paths は文字列配列で指定してください", 400);
+    // Post-parse, pre-mutation guard via centralized workspace policy.
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     if (!state.workspace.isShadow()) {
       return c.text("シャドウワークスペースが選択されていません", 400);
     }
-    const res = state.workspace.acceptChanges(paths);
+    const stagingDir = state.workspace.getStagingPath();
+    if (!stagingDir) {
+      return c.text("シャドウワークスペースが選択されていません", 400);
+    }
+
+    // Resolve the exact pending change paths that `acceptChanges` will touch
+    // using the same path normalization as WorkspaceSync.selectChanges().
+    const pendingChanges = state.workspace.getChanges();
+    const selectedPaths =
+      payload.paths === undefined
+        ? pendingChanges.map((item) => item.path)
+        : (() => {
+            const wanted = new Set(payload.paths.map(normalizeWorkspaceRelPath));
+            return pendingChanges
+              .filter((item) => wanted.has(normalizeWorkspaceRelPath(item.path)))
+              .map((item) => item.path);
+          })();
+
+    if (selectedPaths.length > 0 && (requireAuth || payload.expectedDigests !== undefined)) {
+      if (!payload.expectedDigests) {
+        return c.json(
+          {
+            ok: false,
+            error: "変更の適用には expectedDigests による内容検証が必要です",
+          },
+          400,
+        );
+      }
+      const digestCheck = verifyExpectedStagedDigests(
+        stagingDir,
+        payload.expectedDigests,
+        selectedPaths,
+      );
+      if (!digestCheck.ok) {
+        return c.json(
+          {
+            ok: false,
+            error: `承認後に変更内容が更新されたため適用を中止しました: ${digestCheck.mismatched.join(", ")}`,
+            mismatched: digestCheck.mismatched,
+          },
+          409,
+        );
+      }
+    }
+    const res = state.workspace.acceptChanges(payload.paths);
     return c.json({ ok: true, ...res, changes: state.workspace.getChanges() });
   });
 
@@ -1519,10 +1654,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const paths = await readPaths(c);
     if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
     // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     if (!state.workspace.isShadow()) {
@@ -1538,10 +1674,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const paths = await readPaths(c);
     if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
     // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     if (!state.workspace.isShadow()) {
@@ -1565,13 +1702,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("mode は auto か approval を指定してください", 400);
     }
     const nextSettings: Settings = { ...state.settings, apply_mode: mode };
-    try {
-      saveSettings(state.configPath, nextSettings);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return c.text(msg, 500);
+    const committed = commitSettingsMutation(nextSettings);
+    if (!committed.ok) {
+      return respondSettingsCommitError(c, committed);
     }
-    state.settings = nextSettings;
     return c.json({ ok: true, applyMode: state.settings.apply_mode });
   });
 
@@ -1587,10 +1721,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("JSON が不正です", 400);
     }
     // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     if (typeof body.path !== "string" || !body.path.trim()) {
@@ -1628,10 +1763,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("JSON が不正です", 400);
     }
     // Post-parse, pre-mutation guard (see /api/workspaces/create).
-    if (state.activeRuns.size > 0) {
+    const wsVerdict = evaluateWorkspaceMutationPolicy(activity.snapshot());
+    if (!wsVerdict.allowed) {
       return c.json(
-        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
-        409,
+        { ok: false, error: wsVerdict.error },
+        wsVerdict.status ?? 409,
       );
     }
     if (typeof body.path !== "string" || !body.path.trim()) {
@@ -1651,10 +1787,20 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   app.post("/api/clear", async (c) => {
     const id = activeThreadId();
-    await stopAndAwaitRun(id);
-    state.threads.getThread(id)?.session.clearConversation();
-    state.threads.touchThread(id);
-    return c.json({ ok: true });
+    const denied = ensureCallerCanControlRun(c, id);
+    if (denied) return denied;
+    const releaseTransition = activity.beginThreadTransition();
+    try {
+      await stopAndAwaitRun(id);
+      if (state.activeRuns.has(id)) {
+        return c.json({ error: "実行中のスレッドをクリアできません" }, 409);
+      }
+      state.threads.getThread(id)?.session.clearConversation();
+      state.threads.touchThread(id);
+      return c.json({ ok: true });
+    } finally {
+      releaseTransition();
+    }
   });
 
   // ---- /btw: read-only side Q&A that never touches the main history --------
@@ -1728,8 +1874,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const textProtocol = settingsSnapshot.tool_protocol === "text";
 
     // Everything that can throw (including the awaited JSON-schema build)
-    // lives inside try, so the 60s timer and abort listener are always
-    // cleared in finally instead of leaking on an early failure.
+    // lives inside try, so the 60s timer, abort listener, and activity count
+    // are always cleaned up in finally instead of leaking on an early failure.
+    activity.beginSubagent();
     try {
       const btwTools = textProtocol ? {} : btwRegistry.toAiSdkTools(toolCtx);
       const btwSystem = textProtocol
@@ -1791,6 +1938,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       const msg = err instanceof Error ? err.message : String(err);
       return c.text(`btw failed: ${msg}`, 500);
     } finally {
+      activity.endSubagent();
       clearTimeout(timeoutId);
       clientSignal.removeEventListener("abort", onClientAbort);
     }
@@ -1810,6 +1958,16 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const body = await readJsonObject(c);
     if (!body) {
       return c.text("JSON が不正です", 400);
+    }
+    const skillVerdict = evaluateWorkspaceMutationPolicy(
+      activity.snapshot(),
+      "エージェント実行中はアクティブスキルを変更できません",
+    );
+    if (!skillVerdict.allowed) {
+      return c.json(
+        { ok: false, error: skillVerdict.error },
+        skillVerdict.status ?? 409,
+      );
     }
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const entry = skills.find(
@@ -1859,10 +2017,14 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   app.post("/api/checkpoints/:id/rollback", (c) => {
     const threadId = activeThreadId();
-    if (state.activeRuns.size > 0) {
+    const rollbackVerdict = evaluateWorkspaceMutationPolicy(
+      activity.snapshot(),
+      "エージェント実行中はロールバックできません。停止してから実行してください。",
+    );
+    if (!rollbackVerdict.allowed) {
       return c.json(
-        { error: "エージェント実行中はロールバックできません。停止してから実行してください。" },
-        409,
+        { error: rollbackVerdict.error },
+        rollbackVerdict.status ?? 409,
       );
     }
     const id = c.req.param("id");
@@ -1948,6 +2110,23 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("JSON が不正です", 400);
     }
     const patch = sanitizeGoalPatch(body);
+    // Changing verificationContract / autoContinue / maxAutoContinues mid-run
+    // could silently skip the Independent Verification Auditor or loop bounds.
+    if (
+      state.activeRuns.has(thread.id) ||
+      (activity.snapshot().isBusy &&
+        (patch.verificationContract !== undefined ||
+          patch.autoContinue !== undefined ||
+          patch.maxAutoContinues !== undefined))
+    ) {
+      return c.json(
+        {
+          ok: false,
+          error: "エージェント実行中はゴール・検証条件を変更できません",
+        },
+        409,
+      );
+    }
     thread.session.setGoalState(patch);
     state.threads.touchThread(thread.id);
     return c.json({ goal: thread.session.goal });
@@ -2016,6 +2195,16 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const topic = typeof body.topic === "string" ? body.topic.trim() : "";
     if (topic.length > MEMORY_TOPIC_MAX_CHARS) {
       return c.text(`topic は最大 ${MEMORY_TOPIC_MAX_CHARS} 文字です`, 400);
+    }
+    const memVerdict = evaluateWorkspaceMutationPolicy(
+      activity.snapshot(),
+      "エージェント実行中はメモリを直接更新できません",
+    );
+    if (!memVerdict.allowed) {
+      return c.json(
+        { ok: false, error: memVerdict.error },
+        memVerdict.status ?? 409,
+      );
     }
     const written = memoryStore.writeScoped(projectPath, body.content, {
       scope,
@@ -2097,8 +2286,36 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       }
     }
 
+    if (!activity.beginRunStart()) {
+      return c.json(
+        {
+          error:
+            "設定変更が進行中のため、完了してから実行を開始してください。",
+        },
+        409,
+      );
+    }
+    const runPrincipalId = getRequestPrincipalId(c);
     const controller = new AbortController();
-    state.activeRuns.set(threadId, controller);
+    let settingsSnapshot: Settings;
+    try {
+      // Single-workspace exclusion: never allow two threads to run concurrently
+      // against the shared staging workspace (closes thread-switch TOCTOU).
+      if (state.activeRuns.size > 0) {
+        return c.json(
+          {
+            error:
+              "別のエージェントが実行中です。完了または停止してから送信してください。",
+          },
+          409,
+        );
+      }
+      state.activeRuns.set(threadId, controller);
+      activeRunOwners.set(threadId, runPrincipalId);
+      settingsSnapshot = { ...state.settings };
+    } finally {
+      activity.endRunStart();
+    }
     // Cleanly typed (no definite-assignment assertion): the Promise executor
     // runs synchronously, so `resolveRunDone` is always set before any
     // `settleRunDone()` call can run. The indirection also keeps the compiler
@@ -2120,7 +2337,6 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         state.threads.getActiveThread().title === DEFAULT_THREAD_TITLE;
       const runThread = state.threads.recordUserMessage(text, images);
       const fallbackTitle = runThread.title;
-      const settingsSnapshot = { ...state.settings };
       const effectiveRoot = state.workspace.getCurrentPath();
       const capturedSync = state.workspace.getSync();
       // Tail-injected ephemeral state: never folded into the cached system prefix.
@@ -2163,32 +2379,44 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         subagentSettings === settingsSnapshot
           ? llmClient
           : makeLlmClient(subagentSettings);
-      const spawnSubagent = (req: SpawnSubagentRequest) =>
-        runSubagent(
-          {
-            rootDir: effectiveRoot,
-            settings: subagentSettings,
-            llmClient: subagentLlmClient,
-            logger,
-            ...(reporter ? { reporter } : {}),
-            abortSignal: controller.signal,
-            extraDirs: runThread.session.extraDirs,
-          },
-          req,
-        );
-      const spawnWorker = (req: WorkerSubagentRequest) =>
-        runWorkerSubagent(
-          {
-            parentRootDir: effectiveRoot,
-            settings: settingsSnapshot,
-            llmClient,
-            logger,
-            ...(reporter ? { reporter } : {}),
-            abortSignal: controller.signal,
-            memoryStore,
-          },
-          req,
-        );
+      const spawnSubagent = async (req: SpawnSubagentRequest) => {
+        activity.beginSubagent();
+        try {
+          return await runSubagent(
+            {
+              rootDir: effectiveRoot,
+              settings: subagentSettings,
+              llmClient: subagentLlmClient,
+              logger,
+              ...(reporter ? { reporter } : {}),
+              abortSignal: controller.signal,
+              extraDirs: runThread.session.extraDirs,
+            },
+            req,
+          );
+        } finally {
+          activity.endSubagent();
+        }
+      };
+      const spawnWorker = async (req: WorkerSubagentRequest) => {
+        activity.beginSubagent();
+        try {
+          return await runWorkerSubagent(
+            {
+              parentRootDir: effectiveRoot,
+              settings: settingsSnapshot,
+              llmClient,
+              logger,
+              ...(reporter ? { reporter } : {}),
+              abortSignal: controller.signal,
+              memoryStore,
+            },
+            req,
+          );
+        } finally {
+          activity.endSubagent();
+        }
+      };
 
       const encoder = new TextEncoder();
       const stream = new ReadableStream<Uint8Array>({
@@ -2381,7 +2609,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 const id = crypto.randomUUID();
                 return new Promise<BashApprovalDecision>((resolve) => {
                   const onAbort = () => {
-                    settlePendingApproval(id, {
+                    approvalBindings.settleInternal(id, {
                       approved: false,
                       reason: "実行が中断されました",
                     });
@@ -2390,21 +2618,21 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                     controller.signal.removeEventListener("abort", onAbort);
                     resolve(decision);
                   };
-                  const timer = setTimeout(() => {
-                    settlePendingApproval(id, {
-                      approved: false,
-                      timedOut: true,
-                      reason: "承認待ちがタイムアウトしました",
-                    });
-                  }, bashApprovalTimeoutMs);
-                  if (typeof timer.unref === "function") {
-                    timer.unref();
-                  }
-                  pendingBashApprovals.set(id, {
+                  const record = approvalBindings.register({
+                    id,
                     threadId,
+                    ownerPrincipalId: runPrincipalId,
+                    command: req.command,
+                    rootDir: effectiveRoot,
+                    timeoutMs: bashApprovalTimeoutMs,
+                    onTimeout: () => {
+                      approvalBindings.settleInternal(id, {
+                        approved: false,
+                        timedOut: true,
+                        reason: "承認待ちがタイムアウトしました",
+                      });
+                    },
                     resolve: wrappedResolve,
-                    settled: false,
-                    timer,
                   });
                   controller.signal.addEventListener("abort", onAbort, {
                     once: true,
@@ -2413,6 +2641,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                     type: "bash-approval-request",
                     id,
                     command: req.command,
+                    commandHash: record.commandHash,
                     reasons: req.reasons,
                     timeoutMs: bashApprovalTimeoutMs,
                   });
@@ -2429,6 +2658,19 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 logger,
                 emit,
                 abortSignal: controller.signal,
+                onBackgroundProcessManager: (mgr) =>
+                  activity.registerBackgroundManager(mgr),
+                getBashApprovalMode: () =>
+                  stricterBashApproval(
+                    settingsSnapshot.bash_approval,
+                    state.settings.bash_approval,
+                  ),
+                getBashEnvAllowlist: () => {
+                  const live = new Set(state.settings.bash_env_allowlist);
+                  return settingsSnapshot.bash_env_allowlist.filter((name) =>
+                    live.has(name),
+                  );
+                },
                 ...(reporter ? { consoleReporter: reporter } : {}),
                 popSteerMessages: () => {
                   if (steerQueue.length === 0) return [];
@@ -2475,7 +2717,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                   // Only auto-apply / auto-memory when the agent loop completed cleanly;
                   // never apply half-finished edits from stopped/errored/audit_failed runs.
                   if (endReason !== "completed") return;
-                  if (settingsSnapshot.apply_mode === "auto" && capturedSync) {
+                  if (
+                    settingsSnapshot.apply_mode === "auto" &&
+                    state.settings.apply_mode === "auto" &&
+                    capturedSync
+                  ) {
                     const result = capturedSync.accept();
                     if (result.changed.length > 0) {
                       emit({
@@ -2556,7 +2802,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
               emit({ type: "error", text: msg });
               emit({ type: "done" });
             } finally {
-              cancelPendingApprovalsForThread(
+              approvalBindings.cancelForThread(
                 threadId,
                 "実行が終了したため保留中の承認をキャンセルしました",
               );
@@ -2569,6 +2815,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
               }
               if (state.activeRuns.get(threadId) === controller) {
                 state.activeRuns.delete(threadId);
+                activeRunOwners.delete(threadId);
               }
               if (activeRunWaiters.get(threadId) === runDone) {
                 activeRunWaiters.delete(threadId);
@@ -2625,6 +2872,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       }
       if (state.activeRuns.get(threadId) === controller) {
         state.activeRuns.delete(threadId);
+        activeRunOwners.delete(threadId);
       }
       if (activeRunWaiters.get(threadId) === runDone) {
         activeRunWaiters.delete(threadId);
@@ -2656,6 +2904,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
 
     const threadId = activeThreadId();
+    const denied = ensureCallerCanControlRun(c, threadId);
+    if (denied) return denied;
     const runController = state.activeRuns.get(threadId);
     const queue = steerQueues.get(threadId);
     if (!runController || !queue) {
@@ -2693,38 +2943,62 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!body || typeof body.approved !== "boolean") {
       return c.text("approved (boolean) が必要です", 400);
     }
+    if (body.commandHash !== undefined && typeof body.commandHash !== "string") {
+      return c.json({ error: "commandHash は文字列で指定してください" }, 400);
+    }
+    if (body.command !== undefined && typeof body.command !== "string") {
+      return c.json({ error: "command は文字列で指定してください" }, 400);
+    }
     const reason =
       typeof body.reason === "string" && body.reason.trim().length > 0
         ? body.reason.trim().slice(0, 500)
         : undefined;
-    if (resolvedBashApprovalIds.has(id) && !pendingBashApprovals.has(id)) {
-      return c.json(
-        { error: "この承認リクエストは既に処理済みまたは期限切れです" },
-        409,
-      );
-    }
-    const settled = settlePendingApproval(id, {
-      approved: body.approved,
-      ...(reason !== undefined ? { reason } : {}),
+    const expectedCommandHash =
+      typeof body.commandHash === "string" ? body.commandHash.trim() : undefined;
+    const expectedCommand =
+      typeof body.command === "string" ? body.command : undefined;
+
+    const outcome = approvalBindings.settleFromCaller({
+      id,
+      callerPrincipalId: getRequestPrincipalId(c),
+      decision: {
+        approved: body.approved,
+        ...(reason !== undefined ? { reason } : {}),
+      },
+      ...(expectedCommandHash !== undefined ? { expectedCommandHash } : {}),
+      ...(expectedCommand !== undefined ? { expectedCommand } : {}),
     });
-    if (!settled) {
-      return c.json({ error: "該当する承認リクエストが見つかりません" }, 404);
+    if (!outcome.ok) {
+      return c.json({ error: outcome.error }, outcome.status);
     }
     return c.json({ ok: true });
   });
 
   app.post("/api/stop", (c) => {
+    const id = activeThreadId();
+    const denied = ensureCallerCanControlRun(c, id);
+    if (denied) return denied;
     activeController()?.abort();
-    memoryDistillations.get(activeThreadId())?.abort();
+    memoryDistillations.get(id)?.abort();
     return c.json({ ok: true });
   });
 
   app.post("/api/reset", async (c) => {
     const id = activeThreadId();
-    await stopAndAwaitRun(id);
-    state.threads.resetThread(id);
-    threadCheckpoints.delete(id);
-    return c.json({ ok: true });
+    const denied = ensureCallerCanControlRun(c, id);
+    if (denied) return denied;
+    const releaseTransition = activity.beginThreadTransition();
+    try {
+      await stopAndAwaitRun(id);
+      if (state.activeRuns.has(id)) {
+        return c.json({ error: "実行中のスレッドをリセットできません" }, 409);
+      }
+      state.threads.resetThread(id);
+      threadCheckpoints.delete(id);
+      return c.json({ ok: true });
+    } finally {
+      releaseTransition();
+    }
   });
 
   return { app, state };

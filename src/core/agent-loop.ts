@@ -172,6 +172,23 @@ export interface RunAgentLoopParams {
    * every model family.
    */
   editFormat?: EditFormatMode;
+  /**
+   * Optional lifecycle hook invoked with the run's `BackgroundProcessManager`
+   * so the host server can include live background processes in execution-lock checks.
+   */
+  onBackgroundProcessManager?: (
+    manager: BackgroundProcessManager,
+  ) => (() => void) | void;
+  /**
+   * Optional live-tightening resolver for `bashApprovalMode` so tightening
+   * `bash_approval` mid-run takes effect immediately on the next bash call.
+   */
+  getBashApprovalMode?: () => Settings["bash_approval"];
+  /**
+   * Optional live-tightening resolver for `bashEnvAllowlist` so removing env
+   * vars from the allowlist mid-run takes effect immediately.
+   */
+  getBashEnvAllowlist?: () => string[];
 }
 
 export interface MicroCompactionGateInput {
@@ -514,6 +531,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const circuitBreaker = new CircuitBreaker(MAX_CIRCUIT_ERRORS);
   const dedup = new ToolCallDeduplicator({ rootDir });
   const backgroundProcesses = new BackgroundProcessManager();
+  let unregisterBackgroundManager: (() => void) | void = undefined;
 
   let gateTurn = 0;
   const toolCtx = {
@@ -523,8 +541,16 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     ...(spawnSubagent !== undefined ? { spawnSubagent } : {}),
     ...(spawnWorker !== undefined ? { spawnWorker } : {}),
     ...(memoryStore !== undefined ? { memoryStore } : {}),
-    bashEnvAllowlist: settings.bash_env_allowlist,
-    bashApprovalMode: settings.bash_approval,
+    get bashEnvAllowlist(): string[] {
+      return params.getBashEnvAllowlist
+        ? params.getBashEnvAllowlist()
+        : settings.bash_env_allowlist;
+    },
+    get bashApprovalMode(): Settings["bash_approval"] {
+      return params.getBashApprovalMode
+        ? params.getBashApprovalMode()
+        : settings.bash_approval;
+    },
     ...(requestBashApproval !== undefined ? { requestBashApproval } : {}),
     extraDirs: session.extraDirs,
     ...(doppoHome !== undefined ? { doppoHome } : {}),
@@ -851,6 +877,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   };
 
   try {
+    unregisterBackgroundManager =
+      params.onBackgroundProcessManager?.(backgroundProcesses);
     await logger.write({
       type: "session_start",
       timestamp: new Date().toISOString(),
@@ -2191,6 +2219,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     // Always tear down any background processes started during this run so dev
     // servers / watchers never outlive the turn.
     backgroundProcesses.stopAll();
+    unregisterBackgroundManager?.();
 
     // Integrity guard: never leave a trailing assistant(tool_calls) without its
     // results (abort, circuit-breaker trip, or unexpected exception). Closing the

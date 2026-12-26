@@ -301,6 +301,11 @@ async function main(): Promise<void> {
 
   const openUrl = `http://${formatHostForUrl(started.hostname)}:${started.port}`;
   console.log(`[doppo] open ${openUrl}/ in your browser (Ctrl+C to stop)`);
+  console.log(
+    `[doppo] one-time startup code (10m, single-use): ${started.bootstrapCode}`,
+  );
+  // Open the clean base URL without embedding the secret bootstrap code in OS
+  // process argv or browser URL history; the user pastes the terminal code.
   if (open) openBrowser(`${openUrl}/`);
 
   let shuttingDown = false;

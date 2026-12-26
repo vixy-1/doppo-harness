@@ -124,6 +124,8 @@ export type HarnessEvent =
       type: "bash-approval-request";
       id: string;
       command: string;
+      /** SHA-256 binding hash of command + working directory (integrity guard). */
+      commandHash?: string;
       reasons: string[];
       timeoutMs: number;
     }
