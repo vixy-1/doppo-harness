@@ -551,6 +551,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         ? params.getBashApprovalMode()
         : settings.bash_approval;
     },
+    get networkEgress(): Settings["network_egress"] {
+      return settings.network_egress;
+    },
     ...(requestBashApproval !== undefined ? { requestBashApproval } : {}),
     extraDirs: session.extraDirs,
     ...(doppoHome !== undefined ? { doppoHome } : {}),

@@ -4,6 +4,7 @@ import type { Session } from "../core/session.js";
 import type { ProjectMemoryStore } from "../core/memory-store.js";
 import type { ImageAttachment, TurnUsage } from "../core/types.js";
 import { sanitizeJsonSchemaForGemini } from "../core/model-adapter.js";
+import type { NetworkEgressMode } from "../config/settings.js";
 import type { BashApprovalMode } from "./safety/bash-approval.js";
 import type { BackgroundProcessManager } from "./background-process.js";
 import type { ToolExecutionMeta } from "../observability/adaptive-metrics.js";
@@ -39,6 +40,8 @@ export interface ToolContext {
   bashEnvAllowlist?: string[];
   /** Approval gate mode for bash commands (defaults to "dangerous" — fail-closed — when omitted). */
   bashApprovalMode?: BashApprovalMode;
+  /** Outbound network egress policy for tools and sandboxes (defaults to "deny" — fail-closed). */
+  networkEgress?: NetworkEgressMode;
   /** Interactive approval callback used when `bashApprovalMode` requires confirmation. */
   requestBashApproval?: RequestBashApprovalFn;
   /** Extra read-only (`/add-dir`) directories; writes into them are always refused. */

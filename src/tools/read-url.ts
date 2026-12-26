@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 import { z } from "zod";
 import { capOutput } from "./bash.js";
 import type { HarnessTool } from "./registry.js";
+import { recordGateDecision } from "./safety/pre-tool-gate.js";
 
 export const READ_URL_DEFAULT_TIMEOUT_MS = 15_000;
 export const READ_URL_DEFAULT_MAX_CHARS = 16_000;
@@ -574,6 +575,20 @@ export function createReadUrlTool(deps: ReadUrlDeps = {}): HarnessTool<ReadUrlIn
     async execute(args, ctx) {
       if (ctx.abortSignal.aborted) {
         return { ok: false, output: "ERROR: read_url: aborted" };
+      }
+      const networkEgress = ctx.networkEgress ?? "deny";
+      if (networkEgress !== "allow") {
+        recordGateDecision(ctx.onGateDecision, "read_url", {
+          state: "deny",
+          gate: "network_egress",
+          code: "egress_denied",
+          reason: "network_egress=deny のため外部URLアクセスを拒否しました",
+        });
+        return {
+          ok: false,
+          output:
+            "ERROR: read_url: outbound network egress is denied by default (network_egress=deny).",
+        };
       }
 
       const maxChars = args.max_chars ?? READ_URL_DEFAULT_MAX_CHARS;

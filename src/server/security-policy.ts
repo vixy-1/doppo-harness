@@ -128,6 +128,11 @@ const APPLY_MODE_STRICTNESS: Record<Settings["apply_mode"], number> = {
   approval: 1,
 };
 
+const NETWORK_EGRESS_STRICTNESS: Record<Settings["network_egress"], number> = {
+  allow: 0,
+  deny: 1,
+};
+
 /** Returns the stricter of two `bash_approval` modes (for mid-run tightening). */
 export function stricterBashApproval(
   a: Settings["bash_approval"],
@@ -177,6 +182,15 @@ export function detectSecurityWeakening(
     APPLY_MODE_STRICTNESS[current.apply_mode]
   ) {
     reasons.push(`apply_mode の緩和 (${current.apply_mode} -> ${next.apply_mode})`);
+  }
+
+  if (
+    NETWORK_EGRESS_STRICTNESS[next.network_egress] <
+    NETWORK_EGRESS_STRICTNESS[current.network_egress]
+  ) {
+    reasons.push(
+      `network_egress の緩和 (${current.network_egress} -> ${next.network_egress})`,
+    );
   }
 
   const prevAllow = new Set(current.bash_env_allowlist);

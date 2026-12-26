@@ -70,12 +70,43 @@ function hasRecursiveDelete(command: string): boolean {
   );
 }
 
+function hasMutatingGitConfig(command: string): boolean {
+  const configRe = /\bgit\b([^\r\n;&|]*?)\bconfig\b([^\r\n;&|]*)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = configRe.exec(command)) !== null) {
+    const tail = match[2] ?? "";
+    const tokens = tokenize(tail);
+    const hasReadOnlyFlag = tokens.some((t) =>
+      /^(?:-l|--list|--get|--get-all|--get-regexp|--get-urlmatch|--show-origin|--show-scope)$/i.test(
+        t,
+      ),
+    );
+    const hasMutatingFlag = tokens.some((t) =>
+      /^(?:--global|--system|--local|--worktree|--file|-f|--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|--edit|-e)$/i.test(
+        t,
+      ),
+    );
+    const positional = tokens.filter((t) => !t.startsWith("-"));
+    // Only pure read-only queries (`git config --list`, `git config --get key`)
+    // without mutating flags are safe; setting local/global/worktree config
+    // (e.g. `git config core.hooksPath ...`) requires explicit approval.
+    if (hasMutatingFlag || !hasReadOnlyFlag || positional.length >= 2) {
+      return true;
+    }
+  }
+  // Inline `-c key=val` overrides (case-sensitive so `-C <dir>` stays allowed).
+  if (/\bgit\b[^\r\n;&|]*?\s-c(?:\s|=)/g.test(command)) {
+    return true;
+  }
+  return false;
+}
+
 function hasDangerousGit(command: string): boolean {
   return (
     /\bgit\b[^\r\n;&|]*?\bpush\b/i.test(command) ||
     /\bgit\b[^\r\n;&|]*?\breset\b[^\r\n;&|]*?--hard\b/i.test(command) ||
     /\bgit\b[^\r\n;&|]*?\bclean\b[^\r\n;&|]*?(?:\s-[a-z]*f[a-z]*|--force)\b/i.test(command) ||
-    /\bgit\b[^\r\n;&|]*?\bconfig\b[^\r\n;&|]*?--global\b/i.test(command) ||
+    hasMutatingGitConfig(command) ||
     /\b(?:npm|pnpm|yarn)\b[^\r\n;&|]*?\bpublish\b/i.test(command)
   );
 }

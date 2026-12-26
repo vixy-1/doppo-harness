@@ -57,6 +57,9 @@ export type ApplyMode = z.infer<typeof ApplyModeSchema>;
 export const BashApprovalModeSchema = z.enum(["always", "dangerous", "never"]);
 export type BashApprovalMode = z.infer<typeof BashApprovalModeSchema>;
 
+export const NetworkEgressSchema = z.enum(["deny", "allow"]);
+export type NetworkEgressMode = z.infer<typeof NetworkEgressSchema>;
+
 export const McpServerConfigSchema = z.object({
   name: z.string().trim().min(1).max(64),
   command: z.string().trim().min(1),
@@ -72,7 +75,7 @@ export const DEFAULT_MCP_SERVERS: readonly McpServerConfig[] = [
     name: "playwright",
     command: "npx",
     args: ["-y", "@playwright/mcp@0.0.87"],
-    enabled: true,
+    enabled: false,
   },
 ];
 
@@ -120,9 +123,11 @@ export const SettingsSchema = z.object({
   apply_mode: ApplyModeSchema.default("approval"),
   /** Interactive approval policy for `bash` tool execution. */
   bash_approval: BashApprovalModeSchema.default("dangerous"),
+  /** Outbound network egress policy for agent tools and sandboxes (default-deny). */
+  network_egress: NetworkEgressSchema.default("deny"),
   /** Additional exact environment variable names allowed in bash child processes. */
   bash_env_allowlist: z.array(z.string().trim().min(1)).default(() => []),
-  /** Configured stdio MCP servers. Playwright MCP is enabled by default. */
+  /** Configured stdio MCP servers. Playwright MCP is disabled (opt-in) by default. */
   mcp_servers: z.array(McpServerConfigSchema).default(cloneDefaultMcpServers),
 });
 
@@ -412,6 +417,7 @@ const SettingsPatchSchema = z.object({
     .optional(),
   apply_mode: z.string().optional(),
   bash_approval: z.string().optional(),
+  network_egress: z.string().optional(),
   bash_env_allowlist: z.array(z.string().trim().min(1)).optional(),
   mcp_servers: z.array(McpServerConfigSchema).optional(),
 });
@@ -534,6 +540,18 @@ export function applySettingsPatch(
     bashApproval = normalized;
   }
 
+  let networkEgress = current.network_egress;
+  if (patch.network_egress !== undefined) {
+    const normalized = patch.network_egress.trim().toLowerCase();
+    if (normalized !== "deny" && normalized !== "allow") {
+      return {
+        ok: false,
+        error: "network_egress は deny か allow を指定してください",
+      };
+    }
+    networkEgress = normalized;
+  }
+
   const prevOrigin = tryHttpOrigin(current.endpoint_url);
   const sameOrigin = prevOrigin !== null && prevOrigin === nextOrigin;
   const explicitKey = patch.api_key?.trim() ?? "";
@@ -601,6 +619,7 @@ export function applySettingsPatch(
         : current.compaction_threshold_tokens,
     apply_mode: applyMode,
     bash_approval: bashApproval,
+    network_egress: networkEgress,
     bash_env_allowlist: patch.bash_env_allowlist
       ? [...patch.bash_env_allowlist]
       : [...current.bash_env_allowlist],

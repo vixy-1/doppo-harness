@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { ImageAttachment } from "./types.js";
 import type { HarnessTool, ToolExecutionResult } from "../tools/registry.js";
 import { buildSafeChildEnv } from "../tools/safety/env-filter.js";
+import { recordGateDecision } from "../tools/safety/pre-tool-gate.js";
 
 export interface McpServerConfig {
   name: string;
@@ -946,6 +947,19 @@ export class McpManager {
           description: toolDesc,
           inputSchema: topLevelInputSchema(desc.inputSchema),
           async execute(args, ctx) {
+            const networkEgress = ctx.networkEgress ?? "deny";
+            if (networkEgress !== "allow") {
+              recordGateDecision(ctx.onGateDecision, registeredName, {
+                state: "deny",
+                gate: "mcp_network_egress",
+                code: "egress_denied",
+                reason: `MCP ツール ${serverName}/${desc.name} は network_egress=deny のため実行を拒否しました`,
+              });
+              return {
+                ok: false,
+                output: `ERROR: MCP tool ${serverName}/${desc.name} denied: outbound network egress is disabled (network_egress=deny).`,
+              };
+            }
             return client.callTool(desc.name, args, ctx.abortSignal);
           },
         } satisfies HarnessTool<unknown>;

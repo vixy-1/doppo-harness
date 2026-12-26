@@ -39,7 +39,6 @@ const DENY_SUFFIXES = [
 
 const ALLOW_EXACT = new Set([
   "PATH",
-  "HOME",
   "USER",
   "LOGNAME",
   "SHELL",
@@ -59,11 +58,6 @@ const ALLOW_EXACT = new Set([
   "CI",
   "NO_COLOR",
   "FORCE_COLOR",
-  "USERPROFILE",
-  "HOMEDRIVE",
-  "HOMEPATH",
-  "APPDATA",
-  "LOCALAPPDATA",
   "SYSTEMROOT",
   "WINDIR",
   "COMSPEC",
@@ -104,15 +98,11 @@ const ALLOW_PREFIXES = [
   "NVM_",
   "FNM_",
   "VOLTA_",
-  "PNPM_",
-  "YARN_",
   "BUN_",
   "DENO_",
   "PYENV_",
   "CONDA_",
-  "PIP_",
   "DOTNET_",
-  "XDG_",
 ];
 
 function isHardDenied(key: string): boolean {
@@ -125,6 +115,14 @@ function isHardDenied(key: string): boolean {
   if (DENY_SUFFIXES.some((suffix) => upper.endsWith(suffix))) return true;
   if (upper.includes("_SECRET_")) return true;
   if (upper.includes("COOKIE")) return true;
+  if (
+    upper.includes("_AUTH_") ||
+    upper.endsWith("_AUTH") ||
+    upper.includes("_INDEX_URL") ||
+    upper.includes("_CRED")
+  ) {
+    return true;
+  }
   if (upper.startsWith("NPM_CONFIG_")) {
     const rest = upper.slice("NPM_CONFIG_".length);
     if (/(TOKEN|AUTH|PASSWORD|SECRET)/.test(rest)) return true;
