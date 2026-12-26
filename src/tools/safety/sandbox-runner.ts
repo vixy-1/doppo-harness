@@ -1,0 +1,618 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { NetworkEgressMode } from "../../config/settings.js";
+import { STAGING_MARKER } from "../../core/workspace-sync.js";
+import { isWithinRoot } from "./path-utils.js";
+
+/**
+ * Default per-command OS resource limits enforced via systemd user scopes
+ * (cgroup v2 `pids.max` + `memory.max`) around Linux bubblewrap sandboxes.
+ */
+export const DEFAULT_SANDBOX_TASKS_MAX = 24;
+export const DEFAULT_SANDBOX_MEMORY_MAX = "512M";
+
+export interface SandboxResourceLimits {
+  tasksMax?: number;
+  memoryMax?: string;
+}
+
+export interface SandboxRuntimeInfo {
+  ok: true;
+  bwrapPath: string;
+  systemdRunPath: string | null;
+  hostRuntimeEnv: NodeJS.ProcessEnv;
+}
+
+export interface SandboxRuntimeError {
+  ok: false;
+  code:
+    | "unsupported_platform"
+    | "sandbox_bin_unavailable"
+    | "sandbox_distro_unavailable"
+    | "workspace_invalid";
+  reason: string;
+}
+
+export type SandboxRuntimeResolution = SandboxRuntimeInfo | SandboxRuntimeError;
+
+export interface SandboxSpawnSpec {
+  ok: true;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+}
+
+export type SandboxInvocationResult = SandboxSpawnSpec | SandboxRuntimeError;
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") {
+      return false;
+    }
+    return false;
+  }
+}
+
+function findExecutableOnPath(
+  name: string,
+  pathEnv: string | undefined,
+  fallbacks: readonly string[],
+): string | null {
+  if (name.includes("/") || name.includes("\\")) {
+    return isExecutableFile(name) ? path.resolve(name) : null;
+  }
+  const seen = new Set<string>();
+  const dirs = [
+    ...fallbacks,
+    ...(pathEnv ? pathEnv.split(path.delimiter).filter(Boolean) : []),
+  ];
+  for (const dir of dirs) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const full = path.join(dir, name);
+    if (isExecutableFile(full)) return full;
+  }
+  return null;
+}
+
+function detectSystemdUserRuntime(
+  hostEnv: NodeJS.ProcessEnv,
+): { systemdRunPath: string; hostRuntimeEnv: NodeJS.ProcessEnv } | null {
+  const systemdRunPath = findExecutableOnPath("systemd-run", hostEnv.PATH, [
+    "/usr/bin",
+    "/bin",
+  ]);
+  if (!systemdRunPath) return null;
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const xdgRuntimeDir =
+    hostEnv.XDG_RUNTIME_DIR?.trim() ||
+    (uid !== null ? `/run/user/${uid}` : "");
+  if (!xdgRuntimeDir) return null;
+
+  const privateSock = path.join(xdgRuntimeDir, "systemd", "private");
+  const dbusSock = path.join(xdgRuntimeDir, "bus");
+  let hasRuntimeSocket = false;
+  try {
+    hasRuntimeSocket = fs.existsSync(privateSock) || fs.existsSync(dbusSock);
+  } catch {
+    hasRuntimeSocket = false;
+  }
+  if (!hasRuntimeSocket) return null;
+
+  const hostRuntimeEnv: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin:/bin",
+    XDG_RUNTIME_DIR: xdgRuntimeDir,
+  };
+  if (hostEnv.DBUS_SESSION_BUS_ADDRESS?.trim()) {
+    hostRuntimeEnv.DBUS_SESSION_BUS_ADDRESS = hostEnv.DBUS_SESSION_BUS_ADDRESS.trim();
+  }
+  return { systemdRunPath, hostRuntimeEnv };
+}
+
+/**
+ * Resolves the OS isolation runtime fail-closed.
+ *
+ * - Honors `DOPPO_SANDBOX_BIN` strictly: if set to a missing or non-executable
+ *   path, returns an error instead of falling back to unsandboxed execution.
+ * - Rejects non-Linux platforms fail-closed until native Win32/macOS backends
+ *   are implemented.
+ * - Rejects an explicit `DOPPO_SANDBOX_DISTRO` on Linux when no valid
+ *   `DOPPO_SANDBOX_BIN` override is provided.
+ */
+export function resolveSandboxRuntime(
+  hostEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): SandboxRuntimeResolution {
+  const explicitBin = hostEnv.DOPPO_SANDBOX_BIN?.trim();
+  const explicitDistro = hostEnv.DOPPO_SANDBOX_DISTRO?.trim();
+
+  if (explicitBin) {
+    const found = findExecutableOnPath(explicitBin, hostEnv.PATH, []);
+    if (!found) {
+      return {
+        ok: false,
+        code: "sandbox_bin_unavailable",
+        reason: `Configured DOPPO_SANDBOX_BIN is unavailable or not executable: ${explicitBin}`,
+      };
+    }
+    if (platform !== "linux") {
+      return {
+        ok: false,
+        code: "unsupported_platform",
+        reason: `OS isolation sandbox is not implemented for platform "${platform}"; refusing unsandboxed execution`,
+      };
+    }
+    const systemd = detectSystemdUserRuntime(hostEnv);
+    return {
+      ok: true,
+      bwrapPath: found,
+      systemdRunPath: systemd?.systemdRunPath ?? null,
+      hostRuntimeEnv: systemd?.hostRuntimeEnv ?? { PATH: "/usr/bin:/bin" },
+    };
+  }
+
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      code: "unsupported_platform",
+      reason: `OS isolation sandbox is not implemented for platform "${platform}"; refusing unsandboxed execution`,
+    };
+  }
+
+  if (explicitDistro) {
+    return {
+      ok: false,
+      code: "sandbox_distro_unavailable",
+      reason: `Configured DOPPO_SANDBOX_DISTRO "${explicitDistro}" is not available on native Linux; refusing unsandboxed execution`,
+    };
+  }
+
+  const bwrapPath = findExecutableOnPath("bwrap", hostEnv.PATH, [
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+  ]);
+  if (!bwrapPath) {
+    return {
+      ok: false,
+      code: "sandbox_bin_unavailable",
+      reason:
+        "bubblewrap (bwrap) runtime was not found; refusing unsandboxed execution (fail-closed)",
+    };
+  }
+
+  const systemd = detectSystemdUserRuntime(hostEnv);
+  return {
+    ok: true,
+    bwrapPath,
+    systemdRunPath: systemd?.systemdRunPath ?? null,
+    hostRuntimeEnv: systemd?.hostRuntimeEnv ?? { PATH: "/usr/bin:/bin" },
+  };
+}
+
+function appendSystemRuntimeMounts(
+  bwrapArgs: string[],
+  allowNetwork: boolean,
+  execPath: string,
+): void {
+  bwrapArgs.push("--ro-bind", "/usr", "/usr");
+
+  // Preserve merged-usr symlinks (/bin -> usr/bin, etc.) or bind real dirs on
+  // non-merged-usr distributions.
+  for (const sysPath of ["/bin", "/lib", "/lib64", "/sbin"]) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(sysPath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      try {
+        const target = fs.readlinkSync(sysPath);
+        bwrapArgs.push("--symlink", target, sysPath);
+      } catch {
+        continue;
+      }
+    } else if (stat.isDirectory()) {
+      bwrapArgs.push("--ro-bind", sysPath, sysPath);
+    }
+  }
+
+  // Mount only minimal non-secret /etc runtime files required by glibc/node/git.
+  const etcPaths = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/gitconfig",
+    ...(allowNetwork
+      ? ["/etc/resolv.conf", "/etc/hosts", "/etc/protocols", "/etc/services"]
+      : []),
+  ];
+  for (const etcPath of etcPaths) {
+    try {
+      fs.lstatSync(etcPath);
+      bwrapArgs.push("--ro-bind", etcPath, etcPath);
+    } catch {
+      // Optional system file absent on this distro.
+    }
+  }
+
+  // If Node itself lives outside /usr (e.g. nvm/fnm/custom install), expose its
+  // installation prefix read-only so `node` remains executable inside sandbox.
+  try {
+    const realExec = fs.realpathSync(execPath);
+    if (!isWithinRoot("/usr", realExec)) {
+      const binDir = path.dirname(realExec);
+      const prefixDir =
+        path.basename(binDir) === "bin" ? path.dirname(binDir) : binDir;
+      if (prefixDir !== "/" && prefixDir !== "/home" && prefixDir !== "/root") {
+        bwrapArgs.push("--ro-bind", prefixDir, prefixDir);
+      }
+    }
+  } catch {
+    // Non-fatal: standard /usr/bin/node still resolves.
+  }
+}
+
+/**
+ * Discovers verified `node_modules` symlinks inside a doppo shadow staging
+ * workspace so they can be bind-mounted read-only at their real target path.
+ * Only targets strictly inside the verified `sourcePath` from `.doppo-staging`
+ * whose basename is `node_modules` are admitted.
+ */
+function collectVerifiedStagingNodeModules(realRootDir: string): string[] {
+  const markerPath = path.join(realRootDir, STAGING_MARKER);
+  let markerStat: fs.Stats;
+  try {
+    markerStat = fs.lstatSync(markerPath);
+  } catch {
+    return [];
+  }
+  if (!markerStat.isFile() || markerStat.size > 64 * 1024) return [];
+
+  let sourcePathRaw: unknown;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return [];
+    }
+    sourcePathRaw = (parsed as Record<string, unknown>).sourcePath;
+  } catch {
+    return [];
+  }
+  if (typeof sourcePathRaw !== "string" || !sourcePathRaw.trim()) return [];
+
+  let realSource: string;
+  try {
+    realSource = fs.realpathSync(sourcePathRaw);
+    if (!fs.statSync(realSource).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const verifiedTargets = new Set<string>();
+  const scanDir = (dir: string, depth: number): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.name.toLowerCase() === "node_modules" && entry.isSymbolicLink()) {
+        try {
+          const realTarget = fs.realpathSync(full);
+          if (
+            path.basename(realTarget).toLowerCase() === "node_modules" &&
+            isWithinRoot(realSource, realTarget) &&
+            fs.lstatSync(realTarget).isDirectory()
+          ) {
+            verifiedTargets.add(realTarget);
+          }
+        } catch {
+          // Ignore broken/unreadable symlink; stays unreachable inside sandbox.
+        }
+        continue;
+      }
+      if (
+        depth < 2 &&
+        entry.isDirectory() &&
+        !entry.isSymbolicLink() &&
+        entry.name !== ".git" &&
+        entry.name.toLowerCase() !== "node_modules"
+      ) {
+        scanDir(full, depth + 1);
+      }
+    }
+  };
+  scanDir(realRootDir, 0);
+  return Array.from(verifiedTargets).sort();
+}
+
+function buildSandboxedPath(execPath: string): string {
+  const dirs = ["/usr/local/bin", "/usr/bin", "/bin"];
+  try {
+    const realExecDir = path.dirname(fs.realpathSync(execPath));
+    if (!dirs.includes(realExecDir)) {
+      dirs.unshift(realExecDir);
+    }
+  } catch {
+    // Keep default system dirs.
+  }
+  return dirs.join(":");
+}
+
+function buildSandboxedChildEnv(
+  filteredEnv: NodeJS.ProcessEnv,
+  execPath: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(filteredEnv)) {
+    if (v === undefined) continue;
+    // Never forward host home/temp/XDG/runtime roots into sandboxed env.
+    const upper = k.toUpperCase();
+    if (
+      upper === "HOME" ||
+      upper === "USERPROFILE" ||
+      upper === "TMP" ||
+      upper === "TMPDIR" ||
+      upper === "TEMP" ||
+      upper.startsWith("XDG_") ||
+      upper === "DBUS_SESSION_BUS_ADDRESS"
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  out.HOME = "/tmp";
+  out.TMPDIR = "/tmp";
+  out.TMP = "/tmp";
+  out.TEMP = "/tmp";
+  out.XDG_CONFIG_HOME = "/tmp/.config";
+  out.XDG_CACHE_HOME = "/tmp/.cache";
+  out.XDG_DATA_HOME = "/tmp/.local/share";
+  out.PATH = buildSandboxedPath(execPath);
+  return out;
+}
+
+function appendEnvArgs(
+  bwrapArgs: string[],
+  sandboxEnv: Record<string, string>,
+): void {
+  bwrapArgs.push("--clearenv");
+  for (const [key, value] of Object.entries(sandboxEnv)) {
+    bwrapArgs.push("--setenv", key, value);
+  }
+}
+
+export interface ShellSandboxOptions {
+  command: string;
+  rootDir: string;
+  filteredEnv: NodeJS.ProcessEnv;
+  networkEgress?: NetworkEgressMode;
+  resourceLimits?: SandboxResourceLimits | false;
+  hostEnv?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+}
+
+/**
+ * Builds a fail-closed Linux bubblewrap (+ optional cgroup v2 `systemd-run`)
+ * spawn specification for executing a workspace shell command (`bash` or
+ * `BackgroundProcessManager`).
+ *
+ * Security guarantees enforced by the Linux kernel:
+ * - Mount namespace: only `/workspace` (`rootDir`) is writable; host home,
+ *   parent dirs, `/mnt/c`, and sibling sockets do not exist in the sandbox.
+ * - `.git` protection: if `<rootDir>/.git` exists (directory or worktree
+ *   pointer file), it is overlay-mounted read-only (`EROFS` on tamper).
+ * - Staging `node_modules` protection: verified staging symlinks are mounted
+ *   read-only so `source/node_modules` can be read by Node but never mutated.
+ * - PID + IPC + UTS + Cgroup namespaces + `--die-with-parent`: exiting or
+ *   killing the sandbox atomically terminates all descendants including
+ *   double-forked detached grandchildren.
+ * - Per-run private `--tmpfs /tmp`: concurrent runs never share temp files.
+ * - Network namespace (`--unshare-net` unless `networkEgress === "allow"`):
+ *   blocks host loopback and external egress by default.
+ * - Resource limits (`systemd-run --user --scope -p TasksMax=... -p MemoryMax=...`):
+ *   bounds process fanout and memory usage per command.
+ */
+export function buildShellSandboxInvocation(
+  options: ShellSandboxOptions,
+): SandboxInvocationResult {
+  const hostEnv = options.hostEnv ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+
+  const runtime = resolveSandboxRuntime(hostEnv, platform);
+  if (!runtime.ok) return runtime;
+
+  let realRootDir: string;
+  try {
+    realRootDir = fs.realpathSync(options.rootDir);
+    if (!fs.statSync(realRootDir).isDirectory()) {
+      return {
+        ok: false,
+        code: "workspace_invalid",
+        reason: `Workspace path is not a directory: ${options.rootDir}`,
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      code: "workspace_invalid",
+      reason: `Workspace directory is unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const allowNetwork = options.networkEgress === "allow";
+  const bwrapArgs: string[] = [
+    "--unshare-user",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-uts",
+    "--unshare-cgroup",
+    ...(allowNetwork ? [] : ["--unshare-net"]),
+    "--die-with-parent",
+    "--new-session",
+  ];
+
+  appendSystemRuntimeMounts(bwrapArgs, allowNetwork, execPath);
+  bwrapArgs.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
+
+  // Bind ONLY the active workspace at /workspace.
+  bwrapArgs.push("--bind", realRootDir, "/workspace", "--chdir", "/workspace");
+
+  // Protect .git (both repository directory and worktree pointer file) read-only.
+  const gitEntry = path.join(realRootDir, ".git");
+  try {
+    const gitStat = fs.lstatSync(gitEntry);
+    if (!gitStat.isSymbolicLink() && (gitStat.isDirectory() || gitStat.isFile())) {
+      bwrapArgs.push("--ro-bind", gitEntry, "/workspace/.git");
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      return {
+        ok: false,
+        code: "workspace_invalid",
+        reason: `Failed to inspect .git entry in workspace (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // Expose verified shadow-staging node_modules targets strictly read-only.
+  for (const nmTarget of collectVerifiedStagingNodeModules(realRootDir)) {
+    bwrapArgs.push("--ro-bind", nmTarget, nmTarget);
+  }
+
+  const sandboxEnv = buildSandboxedChildEnv(options.filteredEnv, execPath);
+  appendEnvArgs(bwrapArgs, sandboxEnv);
+
+  bwrapArgs.push("--", "/bin/sh", "-c", options.command);
+
+  const limits = options.resourceLimits;
+  if (limits !== false && runtime.systemdRunPath) {
+    const tasksMax = limits?.tasksMax ?? DEFAULT_SANDBOX_TASKS_MAX;
+    const memoryMax = limits?.memoryMax ?? DEFAULT_SANDBOX_MEMORY_MAX;
+    return {
+      ok: true,
+      command: runtime.systemdRunPath,
+      args: [
+        "--user",
+        "--scope",
+        "-p",
+        `TasksMax=${tasksMax}`,
+        "-p",
+        `MemoryMax=${memoryMax}`,
+        "--quiet",
+        "--",
+        runtime.bwrapPath,
+        ...bwrapArgs,
+      ],
+      cwd: realRootDir,
+      env: runtime.hostRuntimeEnv,
+    };
+  }
+
+  return {
+    ok: true,
+    command: runtime.bwrapPath,
+    args: bwrapArgs,
+    cwd: realRootDir,
+    env: runtime.hostRuntimeEnv,
+  };
+}
+
+export interface McpSandboxOptions {
+  command: string;
+  args: string[];
+  filteredEnv: NodeJS.ProcessEnv;
+  networkEgress?: NetworkEgressMode;
+  hostEnv?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+}
+
+/**
+ * Builds a network-isolated Linux bubblewrap invocation for stdio MCP servers
+ * when `networkEgress !== "allow"`. Keeps stdio JSON-RPC pipes intact while
+ * denying host loopback/network egress and confining readable files to OS
+ * runtime plus explicitly referenced executable/script files.
+ */
+export function buildMcpSandboxInvocation(
+  options: McpSandboxOptions,
+): SandboxInvocationResult {
+  const hostEnv = options.hostEnv ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+
+  const runtime = resolveSandboxRuntime(hostEnv, platform);
+  if (!runtime.ok) return runtime;
+
+  const allowNetwork = options.networkEgress === "allow";
+  const bwrapArgs: string[] = [
+    "--unshare-user",
+    "--unshare-ipc",
+    "--unshare-pid",
+    "--unshare-uts",
+    "--unshare-cgroup",
+    ...(allowNetwork ? [] : ["--unshare-net"]),
+    "--die-with-parent",
+  ];
+
+  appendSystemRuntimeMounts(bwrapArgs, allowNetwork, execPath);
+  bwrapArgs.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp");
+
+  // Bind read-only only the specific script/binary files referenced in command/args
+  // (never their parent directories) so stdio MCP scripts can load without seeing
+  // host home directories or sibling secrets.
+  const roFiles = new Set<string>();
+  const maybeAddRoPath = (raw: string): void => {
+    if (!raw || raw.startsWith("-") || !path.isAbsolute(raw)) return;
+    try {
+      const real = fs.realpathSync(raw);
+      if (isWithinRoot("/usr", real)) return;
+      const st = fs.statSync(real);
+      if (st.isFile()) {
+        roFiles.add(real);
+      }
+    } catch {
+      // Non-path argument (e.g. URL or literal string).
+    }
+  };
+  maybeAddRoPath(options.command);
+  for (const arg of options.args) {
+    maybeAddRoPath(arg);
+  }
+  for (const filePath of Array.from(roFiles).sort()) {
+    bwrapArgs.push("--ro-bind", filePath, filePath);
+  }
+
+  const sandboxEnv = buildSandboxedChildEnv(options.filteredEnv, execPath);
+  appendEnvArgs(bwrapArgs, sandboxEnv);
+
+  bwrapArgs.push("--", options.command, ...options.args);
+
+  return {
+    ok: true,
+    command: runtime.bwrapPath,
+    args: bwrapArgs,
+    cwd: process.cwd(),
+    env: runtime.hostRuntimeEnv,
+  };
+}
