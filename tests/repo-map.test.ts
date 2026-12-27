@@ -155,6 +155,7 @@ describe("Theme 4: TS/JS Repo Map & 3 symbol tools", () => {
       "src/calc.ts",
       [
         "export type CalcResult = { total: number };",
+        "export const CONST_SECRET_INIT: string = 'CONST_VALUE_MUST_NOT_LEAK';",
         "export function calculateSum(a: number, b: number): CalcResult {",
         "  const INTERNAL_MARKER_DO_NOT_SHOW = 9999;",
         "  return { total: a + b + INTERNAL_MARKER_DO_NOT_SHOW * 0 };",
@@ -181,7 +182,7 @@ describe("Theme 4: TS/JS Repo Map & 3 symbol tools", () => {
 
     const symRes = await findSymbol.execute({ name: "calculateSum" }, ctx);
     expect(symRes.ok).toBe(true);
-    expect(symRes.output).toContain("src/calc.ts:2");
+    expect(symRes.output).toContain("src/calc.ts:3");
     expect(symRes.output).toContain("export function calculateSum(a: number, b: number): CalcResult");
     expect(symRes.output).not.toContain("INTERNAL_MARKER_DO_NOT_SHOW");
 
@@ -196,7 +197,9 @@ describe("Theme 4: TS/JS Repo Map & 3 symbol tools", () => {
     const outRes = await outlineFile.execute({ path: "src/calc.ts" }, ctx);
     expect(outRes.ok).toBe(true);
     expect(outRes.output).toContain("L1-L1 [export type]");
-    expect(outRes.output).toContain("L2-L5 [export function] export function calculateSum");
+    expect(outRes.output).toContain("L2-L2 [export const] export const CONST_SECRET_INIT: string");
+    expect(outRes.output).not.toContain("CONST_VALUE_MUST_NOT_LEAK");
+    expect(outRes.output).toContain("L3-L6 [export function] export function calculateSum");
     expect(outRes.output).not.toContain("INTERNAL_MARKER_DO_NOT_SHOW");
 
     // Non-TS/JS rejected cleanly by outline_file

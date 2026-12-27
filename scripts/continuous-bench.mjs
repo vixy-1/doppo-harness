@@ -37,6 +37,9 @@ function parseArgs(argv) {
       continue;
     }
     const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new Error(`missing value for ${flag}`);
+    }
     if (flag === "--generate-selfreg") {
       opts.generateSelfreg = val;
       i += 1;
@@ -116,7 +119,9 @@ async function main() {
     );
     const cmp = compareContinuousBenchRuns(before, after);
     console.log(formatContinuousComparisonMarkdown(cmp));
-    if (cmp.regressions.length > 0) process.exit(1);
+    if (cmp.regressions.length > 0 || cmp.passedToBudgetExceeded.length > 0) {
+      process.exit(1);
+    }
     return;
   }
 

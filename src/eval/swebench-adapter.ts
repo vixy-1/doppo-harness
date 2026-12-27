@@ -27,7 +27,7 @@ import {
  */
 
 export const MAX_FIXED_SUBSET_SIZE = 25;
-export const MIN_FIXED_SUBSET_SIZE = 1;
+export const MIN_FIXED_SUBSET_SIZE = 10;
 
 export const SweBenchSubsetManifestSchema = z
   .object({
@@ -214,6 +214,23 @@ export function assertNoGoldLeak(
       }
     }
   }
+  // Also guard against leaking FAIL_TO_PASS test identifiers into agent payload.
+  const f2pItems = Array.isArray(rawSource.FAIL_TO_PASS)
+    ? rawSource.FAIL_TO_PASS
+    : typeof rawSource.FAIL_TO_PASS === "string"
+      ? [rawSource.FAIL_TO_PASS]
+      : [];
+  for (const testId of f2pItems) {
+    const trimmed = testId.trim();
+    if (trimmed.length < 12) continue;
+    for (const str of stringValues) {
+      if (str.includes(trimmed)) {
+        throw new Error(
+          `anti-leakage violation: FAIL_TO_PASS identifier leaked into agent payload`,
+        );
+      }
+    }
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -375,6 +392,14 @@ export function buildHeadlessDockerArgs(
   opts: DockerHeadlessRunOptions,
 ): string[] {
   const containerRepoDir = opts.containerRepoDir ?? "/testbed";
+  if (
+    !/^\/[A-Za-z0-9._/-]+$/.test(containerRepoDir) ||
+    containerRepoDir.split("/").includes("..")
+  ) {
+    throw new Error(
+      `invalid containerRepoDir "${containerRepoDir}": must be a clean absolute POSIX path without spaces or traversal`,
+    );
+  }
   const networkMode = opts.networkMode ?? "none";
   const doppoDistAbs = path.resolve(opts.doppoDistHostDir);
   const taskFileAbs = path.resolve(opts.taskPayloadHostFile);
@@ -402,9 +427,10 @@ export function buildHeadlessDockerArgs(
     }
   }
 
+  // `-w containerRepoDir` already sets the container working directory safely
+  // without shell interpolation.
   const innerCmd = [
     "set -eu",
-    `cd ${containerRepoDir}`,
     "node /opt/doppo/cli.js --headless --task-file /tmp/doppo-task.json",
     "git diff --binary > /tmp/doppo-out/model.patch",
   ].join(" && ");
@@ -708,6 +734,18 @@ export function importExternalGradingReport(input: {
   const { resolved, unresolved, errored, emptyPatch } = extractGradingSets(
     input.externalReport,
   );
+  const manifestSet = new Set(input.subset.manifest.instanceIds);
+  const foreignIds = [
+    ...resolved,
+    ...unresolved,
+    ...errored,
+    ...emptyPatch,
+  ].filter((id) => !manifestSet.has(id));
+  if (foreignIds.length > 0) {
+    throw new Error(
+      `external grading report contains instance_id(s) outside subset ${input.subset.subsetHash.slice(0, 12)}: ${foreignIds.slice(0, 5).join(", ")}`,
+    );
+  }
 
   const instances: SweBenchGradedInstance[] = input.subset.manifest.instanceIds.map(
     (id) => {
@@ -777,6 +815,11 @@ export function compareSweBenchReports(
   if (previous.subsetHash !== current.subsetHash) {
     throw new Error(
       `subsetHash mismatch: previous=${previous.subsetHash.slice(0, 12)} vs current=${current.subsetHash.slice(0, 12)} (cannot compare different subsets)`,
+    );
+  }
+  if (previous.instances.length !== current.instances.length) {
+    throw new Error(
+      `instance count mismatch: previous=${previous.instances.length} vs current=${current.instances.length} despite matching subsetHash`,
     );
   }
   const prevById = new Map(previous.instances.map((i) => [i.instanceId, i]));

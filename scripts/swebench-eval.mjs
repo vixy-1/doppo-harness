@@ -38,6 +38,9 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new Error(`missing value for ${flag}`);
+    }
     if (flag === "--mode") {
       opts.mode = val;
       i += 1;

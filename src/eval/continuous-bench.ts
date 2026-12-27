@@ -302,12 +302,12 @@ export interface RunContinuousBenchOutput {
 
 function deriveSeparateCheckpointPath(
   baseCheckpointPath: string,
-  newRunId: string,
+  configHash: string,
 ): string {
   const dir = path.dirname(baseCheckpointPath);
   const ext = path.extname(baseCheckpointPath) || ".jsonl";
   const base = path.basename(baseCheckpointPath, ext);
-  return path.join(dir, `${base}-${newRunId}${ext}`);
+  return path.join(dir, `${base}-${configHash.slice(0, 12)}${ext}`);
 }
 
 /**
@@ -315,14 +315,21 @@ function deriveSeparateCheckpointPath(
  * - pre-run budget preview callback,
  * - per-instance immediate `fsync` checkpoint persistence,
  * - automatic resume skipping completed instances when `configHash` matches,
- * - automatic separate run allocation (`newRunId` + distinct checkpoint file)
- *   whenever `configHash` changes,
+ * - automatic separate deterministic run checkpoint (`<base>-<configHash12>.jsonl`)
+ *   whenever `configHash` changes so changed conditions never mix AND still
+ *   resume cleanly across crashes,
  * - strict `budget_exceeded` vs `failed` vs `passed` classification.
  */
 export async function runContinuousBenchmark(
   opts: RunContinuousBenchOptions,
 ): Promise<RunContinuousBenchOutput> {
   const config = ContinuousRunConfigSchema.parse(opts.config);
+  const actualTaskIdsHash = computeTaskIdsHash(opts.instanceIds);
+  if (actualTaskIdsHash !== config.subsetHash) {
+    throw new Error(
+      `subsetHash mismatch: instanceIds hash (${actualTaskIdsHash.slice(0, 12)}) !== config.subsetHash (${config.subsetHash.slice(0, 12)})`,
+    );
+  }
   const configHash = computeContinuousConfigHash(config);
   const budgetPreview = buildBudgetPreview({
     instanceCount: opts.instanceIds.length,
@@ -331,39 +338,43 @@ export async function runContinuousBenchmark(
   });
   opts.onBudgetPreview?.(budgetPreview);
 
-  const existing = loadContinuousCheckpoint(opts.checkpointPath);
+  const existingBase = loadContinuousCheckpoint(opts.checkpointPath);
   let activeCheckpointPath = opts.checkpointPath;
   let startedNewRunDueToConfigChange = false;
   let runId: string;
   let completed: Map<string, ContinuousInstanceResult>;
 
-  if (existing.configHash !== null && existing.configHash !== configHash) {
-    // Condition changed -> treat strictly as a separate run without mutating old checkpoint.
+  if (existingBase.configHash !== null && existingBase.configHash !== configHash) {
+    // Condition changed -> deterministically route to a separate per-configHash
+    // checkpoint file so old runs are untouched AND this changed config can
+    // still resume if interrupted!
     startedNewRunDueToConfigChange = true;
-    runId =
-      opts.runIdOverride ??
-      `run-${configHash.slice(0, 8)}-${crypto.randomBytes(3).toString("hex")}`;
     activeCheckpointPath = deriveSeparateCheckpointPath(
       opts.checkpointPath,
-      runId,
-    );
-    completed = new Map();
-    appendLineFsync(activeCheckpointPath, {
-      kind: "meta",
-      runId,
       configHash,
-      config,
-      createdAt: new Date().toISOString(),
-    });
-  } else if (existing.runId !== null && existing.configHash === configHash) {
+    );
+    const existingDerived = loadContinuousCheckpoint(activeCheckpointPath);
+    if (existingDerived.runId !== null && existingDerived.configHash === configHash) {
+      runId = existingDerived.runId;
+      completed = existingDerived.completed;
+    } else {
+      runId = opts.runIdOverride ?? `run-${configHash.slice(0, 12)}`;
+      completed = new Map();
+      appendLineFsync(activeCheckpointPath, {
+        kind: "meta",
+        runId,
+        configHash,
+        config,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  } else if (existingBase.runId !== null && existingBase.configHash === configHash) {
     // Same condition -> resume!
-    runId = existing.runId;
-    completed = existing.completed;
+    runId = existingBase.runId;
+    completed = existingBase.completed;
   } else {
     // Brand-new checkpoint
-    runId =
-      opts.runIdOverride ??
-      `run-${configHash.slice(0, 8)}-${crypto.randomBytes(3).toString("hex")}`;
+    runId = opts.runIdOverride ?? `run-${configHash.slice(0, 12)}`;
     completed = new Map();
     appendLineFsync(activeCheckpointPath, {
       kind: "meta",
@@ -475,6 +486,8 @@ export interface ContinuousFlipComparison {
   readonly subsetHash: string;
   /** Passed before, failed (non-budget) after. */
   readonly regressions: readonly string[];
+  /** Passed before, hit budget_exceeded after (regression to budget cap). */
+  readonly passedToBudgetExceeded: readonly string[];
   /** Failed or budget_exceeded before, passed after. */
   readonly fixes: readonly string[];
   /** Newly hit budget_exceeded (was passed or failed). */
@@ -522,8 +535,14 @@ export function compareContinuousBenchRuns(
     );
   }
 
+  if (before.results.length !== after.results.length) {
+    throw new Error(
+      `instance count mismatch: before=${before.results.length} vs after=${after.results.length}`,
+    );
+  }
   const prevById = new Map(before.results.map((r) => [r.instanceId, r]));
   const regressions: string[] = [];
+  const passedToBudgetExceeded: string[] = [];
   const fixes: string[] = [];
   const newlyBudgetExceeded: string[] = [];
   const resolvedBudgetExceeded: string[] = [];
@@ -549,6 +568,9 @@ export function compareContinuousBenchRuns(
       cur.status === "budget_exceeded"
     ) {
       newlyBudgetExceeded.push(cur.instanceId);
+      if (prev.status === "passed") {
+        passedToBudgetExceeded.push(cur.instanceId);
+      }
     } else if (prev.status === "passed" && cur.status === "passed") {
       unchangedPass.push(cur.instanceId);
     } else {
@@ -566,6 +588,7 @@ export function compareContinuousBenchRuns(
     datasetVersion: after.datasetVersion,
     subsetHash: after.subsetHash,
     regressions,
+    passedToBudgetExceeded,
     fixes,
     newlyBudgetExceeded,
     resolvedBudgetExceeded,

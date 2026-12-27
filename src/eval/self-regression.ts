@@ -107,17 +107,18 @@ export function assertSelfRegressionPromptNoPatchLeak(
   task: Pick<SelfRegressionTask, "prompt">,
   fixPatch: string,
 ): void {
-  const addedHunkLines = fixPatch
+  const hunkLines = fixPatch
     .split(/\r?\n/)
     .filter(
       (line) =>
-        line.startsWith("+") &&
+        (line.startsWith("+") || line.startsWith("-")) &&
         !line.startsWith("+++") &&
+        !line.startsWith("---") &&
         line.trim().length >= 24,
     )
     .map((line) => line.slice(1).trim());
 
-  for (const codeLine of addedHunkLines) {
+  for (const codeLine of hunkLines) {
     if (task.prompt.includes(codeLine)) {
       throw new Error(
         `anti-leakage violation: fix patch line leaked into self-regression prompt: ${codeLine.slice(0, 60)}`,
@@ -207,10 +208,19 @@ function runVitestInWorktree(
     "vitest",
     "vitest.mjs",
   );
+  const commonArgs = [
+    "run",
+    "--no-cache",
+    "--maxWorkers",
+    "1",
+    "--minWorkers",
+    "1",
+    ...testFiles,
+  ];
   const cmd = fs.existsSync(vitestJs) ? process.execPath : "npx";
   const args = fs.existsSync(vitestJs)
-    ? [vitestJs, "run", "--maxWorkers", "1", "--minWorkers", "1", ...testFiles]
-    : ["vitest", "run", "--maxWorkers", "1", "--minWorkers", "1", ...testFiles];
+    ? [vitestJs, ...commonArgs]
+    : ["vitest", ...commonArgs];
 
   const proc = spawnSync(cmd, args, {
     cwd: worktreeDir,
@@ -372,6 +382,15 @@ export async function generateSelfRegressionTask(
 
     // 4. Build sanitized prompt (commit message ONLY, never fix patch) + frozen verification spec
     const prompt = sanitizeCommitMessageForPrompt(subject, body);
+    for (const tf of testFiles) {
+      if (!/^[A-Za-z0-9._/-]+$/.test(tf) || tf.split("/").includes("..")) {
+        return {
+          ok: false,
+          code: "invalid_test_path",
+          reason: `unsafe test file path "${tf}" cannot be interpolated into verification command`,
+        };
+      }
+    }
     const verificationCommand = `npx vitest run ${testFiles.join(" ")}`;
     const controller = new VerificationFreezeController();
     const freezeRes = await controller.freeze(
@@ -410,13 +429,29 @@ export async function generateSelfRegressionTask(
 
     return { ok: true, task };
   } finally {
+    const cleanupErrors: Error[] = [];
     if (worktreeAdded) {
-      safeRemoveDisposableSelfRegWorktree(liveRepoDir, worktreeDir);
+      try {
+        safeRemoveDisposableSelfRegWorktree(liveRepoDir, worktreeDir);
+      } catch (err) {
+        cleanupErrors.push(err instanceof Error ? err : new Error(String(err)));
+      }
     }
-    const resolvedTempParent = assertSafeDisposableWorktreePath(
-      tempParent,
-      liveRepoDir,
-    );
-    fs.rmSync(resolvedTempParent, { recursive: true, force: false });
+    try {
+      const resolvedTempParent = assertSafeDisposableWorktreePath(
+        tempParent,
+        liveRepoDir,
+      );
+      if (fs.existsSync(resolvedTempParent)) {
+        fs.rmSync(resolvedTempParent, { recursive: true, force: false });
+      }
+    } catch (err) {
+      cleanupErrors.push(err instanceof Error ? err : new Error(String(err)));
+    }
+    if (cleanupErrors.length > 0) {
+      throw new Error(
+        `disposable self-regression cleanup failed: ${cleanupErrors.map((e) => e.message).join("; ")}`,
+      );
+    }
   }
 }

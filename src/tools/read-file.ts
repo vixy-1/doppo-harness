@@ -120,13 +120,16 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
       // only unlocks the lines the model really saw.
       let endIndex = startIndex;
       let used = 0;
+      let singleLineSliced = false;
       let outputLines: string[] = [];
       for (let i = startIndex; i < hardEnd; i++) {
         let numbered = `${i + 1} | ${lines[i]!}`;
         if (numbered.length > charBudget) {
           // A single line longer than the whole budget: show it sliced rather
-          // than dropping the entire read.
+          // than dropping the entire read, and mark truncated so read-before-edit
+          // never treats hidden characters as fully read.
           numbered = numbered.slice(0, charBudget);
+          singleLineSliced = true;
         }
         const cost = numbered.length + (outputLines.length > 0 ? 1 : 0);
         if (used + cost > charBudget && outputLines.length > 0) {
@@ -136,13 +139,16 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
         used += cost;
         endIndex = i + 1;
       }
-      const charCapped = endIndex < hardEnd;
+      const charCapped = endIndex < hardEnd || singleLineSliced;
 
-      if (startIndex === 0 && endIndex >= total) {
+      if (!singleLineSliced && startIndex === 0 && endIndex >= total) {
         ctx.session.markRead(key);
-      } else {
+      } else if (!singleLineSliced) {
         // Partial reads only unlock edits inside the lines actually shown.
         ctx.session.markPartialRead(key, startIndex + 1, endIndex);
+      } else if (endIndex - 1 > startIndex) {
+        // Exclude the sliced line from unlocked edit range.
+        ctx.session.markPartialRead(key, startIndex + 1, endIndex - 1);
       }
 
       let output = outputLines.join("\n");

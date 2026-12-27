@@ -9,7 +9,7 @@ import {
   type OnGateDecisionFn,
 } from "./safety/pre-tool-gate.js";
 import { evaluateReadGate } from "./safety/sensitive-paths.js";
-import { getRepoSymbolIndex } from "./repo-map.js";
+import { getRepoSymbolIndex, isTypeScriptParserAvailable } from "./repo-map.js";
 import {
   ResponseFormatSchema,
   resolveResponseFormat,
@@ -261,14 +261,16 @@ export function createRepoOverviewTool(): HarnessTool<RepoOverviewInput> {
 
       const effectiveTokenBudget =
         args.token_budget ?? (isConcise ? 1_024 : undefined);
-      const repoMap = getRepoSymbolIndex(governingRoot).buildRankedRepoMap({
-        subDir: baseDir,
-        ...(args.focus_files ? { focusFiles: args.focus_files } : {}),
-        ...(effectiveTokenBudget !== undefined
-          ? { tokenBudget: effectiveTokenBudget }
-          : {}),
-        ...(ctx.onGateDecision ? { onGateDecision: ctx.onGateDecision } : {}),
-      });
+      const repoMap = isTypeScriptParserAvailable()
+        ? getRepoSymbolIndex(governingRoot).buildRankedRepoMap({
+            subDir: baseDir,
+            ...(args.focus_files ? { focusFiles: args.focus_files } : {}),
+            ...(effectiveTokenBudget !== undefined
+              ? { tokenBudget: effectiveTokenBudget }
+              : {}),
+            ...(ctx.onGateDecision ? { onGateDecision: ctx.onGateDecision } : {}),
+          })
+        : { text: "", tokens: 0, entries: [] };
       if (repoMap.text) {
         sections.push(
           "",

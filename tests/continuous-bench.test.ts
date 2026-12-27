@@ -205,6 +205,23 @@ describe("Theme 7: two-tier continuous benchmark & self-regression generator", (
     expect(separateRun.activeCheckpointPath).not.toBe(checkpointPath);
     expect(fs.existsSync(separateRun.activeCheckpointPath)).toBe(true);
 
+    // 3b. Re-invoking with the SAME changed config resumes from its deterministic derived checkpoint (0 re-executed!)
+    const run3bCalls: string[] = [];
+    const separateResumed = await runContinuousBenchmark({
+      config: changedConfig,
+      instanceIds: taskIds,
+      checkpointPath,
+      executeInstance: async (id) => {
+        run3bCalls.push(id);
+        throw new Error(`should not re-execute completed ${id}`);
+      },
+    });
+    expect(run3bCalls).toEqual([]);
+    expect(separateResumed.skippedResumed).toBe(3);
+    expect(separateResumed.activeCheckpointPath).toBe(
+      separateRun.activeCheckpointPath,
+    );
+
     // 4. Regression comparison focuses on flip list + median turns/tokens deltas
     const cmp = compareContinuousBenchRuns(resumed.report, separateRun.report);
     expect(cmp.regressions).toEqual(["hd-01"]);

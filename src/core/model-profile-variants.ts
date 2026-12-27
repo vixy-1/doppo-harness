@@ -181,6 +181,21 @@ const TOOL_DESCRIPTION_KEYS = new Set([
   "not_found",
 ]);
 
+const FAILURE_SECRET_PATTERN =
+  /(?:\b(?:sk-[a-z0-9_-]{16,}|ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|npm_[a-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]+ PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{20,})/gi;
+
+function redactFailureText(raw: string): string {
+  return raw
+    .replace(FAILURE_SECRET_PATTERN, "[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizeEvidenceSegment(raw: string): string {
+  return redactFailureText(raw).replace(/\|/g, "/");
+}
+
 /**
  * Classifies a benchmark failure into one of the four actionable routing
  * buckets: `tool-boundary-middleware`, `tool-description`, `model-limit`, or
@@ -191,7 +206,8 @@ export function classifyFailureRoute(input: FailureRouteClassificationInput): {
   readonly reason: string;
 } {
   const counts = input.failureCategories ?? {};
-  const errLower = (input.error ?? "").toLowerCase();
+  const safeError = input.error ? redactFailureText(input.error).slice(0, 140) : "";
+  const errLower = safeError.toLowerCase();
   const endLower = input.endReason.toLowerCase();
 
   let boundaryCount = 0;
@@ -212,7 +228,7 @@ export function classifyFailureRoute(input: FailureRouteClassificationInput): {
   ) {
     return {
       category: "tool-boundary-middleware",
-      reason: `tool/middleware boundary failure (boundaryCount=${boundaryCount}, endReason=${input.endReason}${input.error ? `, error=${input.error.slice(0, 140)}` : ""})`,
+      reason: `tool/middleware boundary failure (boundaryCount=${boundaryCount}, endReason=${input.endReason}${safeError ? `, error=${safeError}` : ""})`,
     };
   }
 
@@ -225,7 +241,7 @@ export function classifyFailureRoute(input: FailureRouteClassificationInput): {
   ) {
     return {
       category: "tool-description",
-      reason: `tool schema/selection misuse (descriptionCount=${descriptionCount}, endReason=${input.endReason}${input.error ? `, error=${input.error.slice(0, 140)}` : ""})`,
+      reason: `tool schema/selection misuse (descriptionCount=${descriptionCount}, endReason=${input.endReason}${safeError ? `, error=${safeError}` : ""})`,
     };
   }
 
@@ -248,18 +264,23 @@ export function classifyFailureRoute(input: FailureRouteClassificationInput): {
 
   return {
     category: "prompt",
-    reason: `task verification failed without boundary/schema/limit fault (endReason=${input.endReason}, toolErrors=${input.toolErrors ?? 0}${input.error ? `, error=${input.error.slice(0, 140)}` : ""})`,
+    reason: `task verification failed without boundary/schema/limit fault (endReason=${input.endReason}, toolErrors=${input.toolErrors ?? 0}${safeError ? `, error=${safeError}` : ""})`,
   };
 }
 
 /**
  * Appends a single validated failure-routing log entry to JSONL with `fsync`.
+ * Scrubs any credential-shaped strings before writing to disk.
  */
 export function appendFailureRoutingLog(
   logPath: string,
   entry: FailureRoutingLogEntry,
 ): void {
-  const validated = FailureRoutingLogEntrySchema.parse(entry);
+  const sanitized: FailureRoutingLogEntry = {
+    ...entry,
+    reason: redactFailureText(entry.reason),
+  };
+  const validated = FailureRoutingLogEntrySchema.parse(sanitized);
   fs.mkdirSync(path.dirname(path.resolve(logPath)), { recursive: true });
   const fd = fs.openSync(logPath, "a", 0o600);
   try {
@@ -317,17 +338,17 @@ export function formatFailureRouteAsRubricEvidence(
 ): string {
   const cats = Object.entries(entry.failureCategories)
     .filter(([, n]) => n > 0)
-    .map(([k, n]) => `${k}=${n}`)
+    .map(([k, n]) => `${sanitizeEvidenceSegment(k)}=${n}`)
     .join(", ");
   return [
     `failure-route[${entry.category}]`,
-    `run=${entry.runId}`,
-    `task=${entry.taskId}`,
+    `run=${sanitizeEvidenceSegment(entry.runId)}`,
+    `task=${sanitizeEvidenceSegment(entry.taskId)}`,
     `family=${entry.modelFamily}`,
     `variant=${entry.variantHash.slice(0, 12)}`,
-    `end=${entry.endReason}`,
+    `end=${sanitizeEvidenceSegment(entry.endReason)}`,
     ...(cats ? [`counts={${cats}}`] : []),
-    `detail=${entry.reason}`,
+    `detail=${sanitizeEvidenceSegment(entry.reason)}`,
   ].join(" | ");
 }
 
@@ -380,7 +401,29 @@ const FULL_PROMPT_TAGS = [
   "<rules>",
   "</rules>",
   "<memory_policy>",
+  "</memory_policy>",
+  "<output_style>",
+  "</output_style>",
 ] as const;
+
+/**
+ * In-process ledger enforcing single-touch held-out evaluation per
+ * `(baseVariantHash, candidateVariantHash)` pair even if a caller replays an
+ * earlier pre-held-out `OfflineVariantWorkflowState` object.
+ */
+const CONSUMED_HELDOUT_LEDGER = new Set<string>();
+
+function heldOutLedgerKey(state: OfflineVariantWorkflowState): string {
+  return `${state.baseVariant.variantHash}::${state.candidateVariant.variantHash}`;
+}
+
+function containsCorePromptTag(text: string): string | null {
+  const lower = text.toLowerCase();
+  for (const tag of FULL_PROMPT_TAGS) {
+    if (lower.includes(tag)) return tag;
+  }
+  return null;
+}
 
 const NARROW_DEFAULT_TOOLS = new Set([
   "read_file",
@@ -413,6 +456,7 @@ export interface OfflineVariantWorkflowState {
   readonly repairRationale: string;
   readonly repairEvaluated: boolean;
   readonly repairTaskIds: readonly string[];
+  readonly gateTaskIds: readonly string[];
   readonly gateResult: BenchmarkGateResult | null;
   readonly gatePassed: boolean;
   readonly heldOutConsumed: boolean;
@@ -464,14 +508,13 @@ export function createOfflineCandidateVariant(
 
   const nextFragments = patch.promptFragments ?? baseVariant.promptFragments;
   for (const frag of nextFragments) {
-    for (const forbiddenTag of FULL_PROMPT_TAGS) {
-      if (frag.includes(forbiddenTag)) {
-        return {
-          ok: false,
-          code: "full_prompt_replacement_forbidden",
-          reason: `promptFragments must remain model-specific fragments on top of the shared core prompt (found forbidden core tag "${forbiddenTag}")`,
-        };
-      }
+    const foundTag = containsCorePromptTag(frag);
+    if (foundTag) {
+      return {
+        ok: false,
+        code: "full_prompt_replacement_forbidden",
+        reason: `promptFragments must remain model-specific fragments on top of the shared core prompt (found forbidden core tag "${foundTag}")`,
+      };
     }
   }
 
@@ -480,6 +523,14 @@ export function createOfflineCandidateVariant(
     ...(patch.toolDescriptionOverrides ?? {}),
   };
   for (const [toolName, desc] of Object.entries(nextOverrides)) {
+    const foundOverrideTag = containsCorePromptTag(desc);
+    if (foundOverrideTag) {
+      return {
+        ok: false,
+        code: "tool_override_core_tag_forbidden",
+        reason: `toolDescriptionOverrides["${toolName}"] must not embed core system prompt tag "${foundOverrideTag}"`,
+      };
+    }
     if (NARROW_DEFAULT_TOOLS.has(toolName)) {
       if (!desc.includes("bash より常にこちら") || !desc.includes("既定ツール")) {
         return {
@@ -516,6 +567,7 @@ export function createOfflineCandidateVariant(
       repairRationale,
       repairEvaluated: false,
       repairTaskIds: Object.freeze([]),
+      gateTaskIds: Object.freeze([]),
       gateResult: null,
       gatePassed: false,
       heldOutConsumed: false,
@@ -575,14 +627,16 @@ export function evaluateOfflineVariantOnSplit(
       gateResult,
       state: Object.freeze({
         ...state,
+        gateTaskIds: Object.freeze([...input.candidateReport.taskIds]),
         gateResult,
         gatePassed,
       }),
     };
   }
 
-  // `held-out` split: fail-closed if gate hasn't passed or held-out was already touched!
-  if (!state.gatePassed) {
+  // `held-out` split: fail-closed if gate hasn't passed, taskIds overlap
+  // repair/gate splits, or held-out was already touched (state OR ledger)!
+  if (!state.gatePassed || state.gateResult?.verdict !== "improved") {
     return {
       ok: false,
       code: "gate_not_passed",
@@ -590,7 +644,8 @@ export function evaluateOfflineVariantOnSplit(
         "held-out evaluation is blocked until the gate split achieves verdict === 'improved'",
     };
   }
-  if (state.heldOutConsumed) {
+  const ledgerKey = heldOutLedgerKey(state);
+  if (state.heldOutConsumed || CONSUMED_HELDOUT_LEDGER.has(ledgerKey)) {
     return {
       ok: false,
       code: "held_out_already_consumed",
@@ -598,7 +653,22 @@ export function evaluateOfflineVariantOnSplit(
         "held-out split may only be touched once per candidate variant; create a new versioned candidate after offline diagnosis",
     };
   }
+  const seenPriorTasks = new Set([
+    ...state.repairTaskIds,
+    ...state.gateTaskIds,
+  ]);
+  const overlap = input.candidateReport.taskIds.filter((id) =>
+    seenPriorTasks.has(id),
+  );
+  if (overlap.length > 0) {
+    return {
+      ok: false,
+      code: "held_out_split_overlap",
+      reason: `held-out taskIds must be disjoint from repair/gate splits (overlap: ${overlap.join(", ")})`,
+    };
+  }
 
+  CONSUMED_HELDOUT_LEDGER.add(ledgerKey);
   const heldOutResult = evaluateBenchmarkGate(
     input.baselineReport,
     input.candidateReport,
@@ -627,8 +697,8 @@ export type VariantAdoptionResult =
 /**
  * Emits a human-approved adoption artifact for committing into `PROFILES`.
  * Fails closed unless:
- * - gate split passed (`improved`),
- * - held-out split was evaluated once and passed (`improved`),
+ * - gate split verdict is strictly `"improved"`,
+ * - held-out split was evaluated once and verdict is strictly `"improved"`,
  * - explicit human reviewer (`approvedBy`) and rationale are provided.
  */
 export function approveOfflineVariantForAdoption(
@@ -639,18 +709,28 @@ export function approveOfflineVariantForAdoption(
     readonly approvedAt?: string;
   },
 ): VariantAdoptionResult {
-  if (!state.gatePassed || !state.gateResult) {
+  if (
+    !state.gatePassed ||
+    !state.gateResult ||
+    state.gateResult.verdict !== "improved"
+  ) {
     return {
       ok: false,
       code: "gate_required",
-      reason: "cannot adopt variant without a passing gate verdict",
+      reason: "cannot adopt variant without a passing gate verdict ('improved')",
     };
   }
-  if (!state.heldOutConsumed || !state.heldOutPassed || !state.heldOutResult) {
+  if (
+    !state.heldOutConsumed ||
+    !state.heldOutPassed ||
+    !state.heldOutResult ||
+    state.heldOutResult.verdict !== "improved"
+  ) {
     return {
       ok: false,
       code: "held_out_required",
-      reason: "cannot adopt variant without a passing single-touch held-out verdict",
+      reason:
+        "cannot adopt variant without a passing single-touch held-out verdict ('improved')",
     };
   }
   const approvedBy = approval.approvedBy.trim();

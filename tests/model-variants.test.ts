@@ -439,7 +439,8 @@ describe("Theme 5: model profile variants, response_format, failure routing, and
     expect(gatePass.state.gatePassed).toBe(true);
     state = gatePass.state;
 
-    // Single-touch held-out evaluation succeeds ONCE
+    // Single-touch held-out evaluation succeeds ONCE (remember pre-held-out state to verify ledger replay defense)
+    const preHeldOutState = state;
     const heldOutPass = evaluateOfflineVariantOnSplit(state, {
       split: "held-out",
       baselineReport: makeSuiteReport({
@@ -469,7 +470,27 @@ describe("Theme 5: model profile variants, response_format, failure routing, and
     expect(heldOutPass.state.heldOutConsumed).toBe(true);
     state = heldOutPass.state;
 
-    // Touching held-out a second time MUST be refused mechanically
+    // Touching held-out a second time MUST be refused mechanically — even when replaying preHeldOutState!
+    const replayHeldOut = evaluateOfflineVariantOnSplit(preHeldOutState, {
+      split: "held-out",
+      baselineReport: makeSuiteReport({
+        taskIds: ["h1", "h2"],
+        successPerRun: [[true, false], [true, false], [true, false]],
+        turnsPerTask: [10, 12],
+        tokensPerTask: [5200, 6100],
+      }),
+      candidateReport: makeSuiteReport({
+        taskIds: ["h1", "h2"],
+        successPerRun: [[true, true], [true, true], [true, true]],
+        turnsPerTask: [6, 7],
+        tokensPerTask: [2900, 3200],
+      }),
+    });
+    expect(replayHeldOut.ok).toBe(false);
+    if (!replayHeldOut.ok) {
+      expect(replayHeldOut.code).toBe("held_out_already_consumed");
+    }
+
     const secondHeldOut = evaluateOfflineVariantOnSplit(state, {
       split: "held-out",
       baselineReport: makeSuiteReport({

@@ -67,7 +67,8 @@ export type RecordLessonResult =
         | "missing_failure_trace"
         | "missing_success_trace"
         | "unverified_success_trace"
-        | "stale_pair_trace";
+        | "stale_pair_trace"
+        | "superseded_pair_trace";
       detail: string;
     };
 
@@ -486,6 +487,13 @@ export class TaskMemoryStore {
         ok: false,
         code: "stale_pair_trace",
         detail: `successTraceId "${input.successTraceId}" is stale (changed files: ${successTrace.staleFiles.join(", ")})`,
+      };
+    }
+    if (successTrace.effectiveStatus === "superseded") {
+      return {
+        ok: false,
+        code: "superseded_pair_trace",
+        detail: `successTraceId "${input.successTraceId}" has been superseded by a newer trace`,
       };
     }
 

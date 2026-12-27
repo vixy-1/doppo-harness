@@ -120,12 +120,22 @@ function singlePatternsOverlap(a: string, b: string): boolean {
   if (!aHasWild && bHasWild) {
     if (globPatternToRegex(b).test(a)) return true;
     const bPref = staticPrefix(b);
-    return bPref === a || bPref.startsWith(`${a}/`);
+    return (
+      bPref === "" ||
+      bPref === a ||
+      bPref.startsWith(`${a}/`) ||
+      a.startsWith(`${bPref}/`)
+    );
   }
   if (aHasWild && !bHasWild) {
     if (globPatternToRegex(a).test(b)) return true;
     const aPref = staticPrefix(a);
-    return aPref === b || aPref.startsWith(`${b}/`);
+    return (
+      aPref === "" ||
+      aPref === b ||
+      aPref.startsWith(`${b}/`) ||
+      b.startsWith(`${aPref}/`)
+    );
   }
   // Both contain wildcards: compare static directory prefixes conservatively
   // plus single-segment extension discrimination when prefixes match.
@@ -636,6 +646,7 @@ export type AcquireSlotResult =
  */
 export class WorkerCoordinator {
   private readonly active = new Map<string, ActiveSlot>();
+  private readonly pendingIds = new Set<string>();
   private readonly records = new Map<string, CoordinatedWorkerRecord>();
 
   constructor(private readonly overlapPolicy: ScopeOverlapPolicy = "reject") {}
@@ -655,7 +666,7 @@ export class WorkerCoordinator {
   }): Promise<AcquireSlotResult> {
     const workerId =
       params.workerId?.trim() || `w-${crypto.randomBytes(3).toString("hex")}`;
-    if (this.records.has(workerId)) {
+    if (this.records.has(workerId) || this.pendingIds.has(workerId)) {
       return {
         ok: false,
         code: "duplicate_worker_id",
@@ -674,72 +685,86 @@ export class WorkerCoordinator {
     const writeScope = normScope.patterns;
     const dependsOn = (params.dependsOn ?? []).map((d) => d.trim()).filter(Boolean);
 
-    // 1. Enforce dependsOn ordering: wait for running dependencies; reject missing or failed ones.
-    for (const depId of dependsOn) {
-      const activeDep = this.active.get(depId);
-      if (activeDep) {
-        await activeDep.done;
-      }
-      const depRecord = this.records.get(depId);
-      if (!depRecord) {
-        return {
-          ok: false,
-          code: "dependency_not_found",
-          detail: `dependsOn worker "${depId}" has not been started in this coordinator`,
-        };
-      }
-      if (depRecord.status !== "completed") {
-        return {
-          ok: false,
-          code: "dependency_failed",
-          detail: `dependsOn worker "${depId}" ended with status="${depRecord.status}"`,
-        };
-      }
-    }
-
-    // 2. Enforce mechanical writeScope non-overlap across concurrent active workers.
-    while (true) {
-      let conflict: ActiveSlot | undefined;
-      for (const slot of this.active.values()) {
-        if (writeScopesOverlap(writeScope, slot.writeScope)) {
-          conflict = slot;
-          break;
+    // Reserve workerId synchronously before any async wait to prevent races.
+    this.pendingIds.add(workerId);
+    try {
+      // 1. Enforce dependsOn ordering: wait for running dependencies; reject missing or failed ones.
+      for (const depId of dependsOn) {
+        const activeDep = this.active.get(depId);
+        if (activeDep) {
+          await activeDep.done;
+        }
+        const depRecord = this.records.get(depId);
+        if (!depRecord) {
+          return {
+            ok: false,
+            code: "dependency_not_found",
+            detail: `dependsOn worker "${depId}" has not been started in this coordinator`,
+          };
+        }
+        if (depRecord.status !== "completed") {
+          return {
+            ok: false,
+            code: "dependency_failed",
+            detail: `dependsOn worker "${depId}" ended with status="${depRecord.status}"`,
+          };
         }
       }
-      if (!conflict) break;
-      if (this.overlapPolicy === "reject") {
+
+      // 2. Enforce mechanical writeScope non-overlap across concurrent active workers.
+      while (true) {
+        let conflict: ActiveSlot | undefined;
+        for (const slot of this.active.values()) {
+          if (writeScopesOverlap(writeScope, slot.writeScope)) {
+            conflict = slot;
+            break;
+          }
+        }
+        if (!conflict) break;
+        if (this.overlapPolicy === "reject") {
+          return {
+            ok: false,
+            code: "scope_overlap",
+            conflictingWorkerId: conflict.workerId,
+            detail: `writeScope [${writeScope.join(", ") || "**"}] overlaps with active worker "${conflict.workerId}" ([${conflict.writeScope.join(", ") || "**"}])`,
+          };
+        }
+        await conflict.done;
+      }
+
+      if (this.records.has(workerId)) {
         return {
           ok: false,
-          code: "scope_overlap",
-          conflictingWorkerId: conflict.workerId,
-          detail: `writeScope [${writeScope.join(", ") || "**"}] overlaps with active worker "${conflict.workerId}" ([${conflict.writeScope.join(", ") || "**"}])`,
+          code: "duplicate_worker_id",
+          detail: `workerId "${workerId}" is already registered in this coordinator`,
         };
       }
-      await conflict.done;
+
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const slot: ActiveSlot = { workerId, writeScope, done, resolveDone };
+      this.active.set(workerId, slot);
+      const record: CoordinatedWorkerRecord = {
+        workerId,
+        writeScope,
+        dependsOn,
+        status: "running",
+      };
+      this.records.set(workerId, record);
+
+      const release = (outcome: { ok: boolean; branch?: string; commitSha?: string }) => {
+        record.status = outcome.ok ? "completed" : "failed";
+        if (outcome.branch !== undefined) record.branch = outcome.branch;
+        if (outcome.commitSha !== undefined) record.commitSha = outcome.commitSha;
+        this.active.delete(workerId);
+        slot.resolveDone();
+      };
+
+      return { ok: true, workerId, release };
+    } finally {
+      this.pendingIds.delete(workerId);
     }
-
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve;
-    });
-    const slot: ActiveSlot = { workerId, writeScope, done, resolveDone };
-    this.active.set(workerId, slot);
-    const record: CoordinatedWorkerRecord = {
-      workerId,
-      writeScope,
-      dependsOn,
-      status: "running",
-    };
-    this.records.set(workerId, record);
-
-    const release = (outcome: { ok: boolean; branch?: string; commitSha?: string }) => {
-      record.status = outcome.ok ? "completed" : "failed";
-      if (outcome.branch !== undefined) record.branch = outcome.branch;
-      if (outcome.commitSha !== undefined) record.commitSha = outcome.commitSha;
-      this.active.delete(workerId);
-      slot.resolveDone();
-    };
-
-    return { ok: true, workerId, release };
   }
 }

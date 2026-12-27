@@ -58,6 +58,9 @@ describe("Theme 1: writeScope matching & WorkerCoordinator concurrency/dependenc
     expect(writeScopesOverlap(["src/a.ts"], ["src/b.ts"])).toBe(false);
     expect(writeScopesOverlap(["src/*.ts"], ["src/*.md"])).toBe(false);
     expect(writeScopesOverlap(["src/core/**"], ["src/core/loop.ts"])).toBe(true);
+    expect(writeScopesOverlap(["src/core"], ["src/**/*.ts"])).toBe(true);
+    expect(writeScopesOverlap(["src/core"], ["**/*.ts"])).toBe(true);
+    expect(writeScopesOverlap(["src/core"], ["src/*/index.ts"])).toBe(true);
     expect(writeScopesOverlap(["src/core"], ["src/core/sub/a.ts"])).toBe(true);
     expect(writeScopesOverlap([], ["src/a.ts"])).toBe(true);
 

@@ -43,7 +43,15 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
     expect(loaded.subsetHash).toMatch(/^[0-9a-f]{64}$/);
     expect(loaded.subsetHash).toBe(computeSubsetHash(loaded.manifest));
 
-    // Reject oversized (>25) subset manifests (never run all 500)
+    // Reject undersized (<10) and oversized (>25) subset manifests (fixed 10..25 canary policy)
+    const tooSmall = {
+      schemaVersion: 1,
+      dataset: "princeton-nlp/SWE-bench_Verified",
+      version: "too-small",
+      instanceIds: ["repo__pkg-1", "repo__pkg-2"],
+    };
+    expect(SweBenchSubsetManifestSchema.safeParse(tooSmall).success).toBe(false);
+
     const tooBig = {
       schemaVersion: 1,
       dataset: "princeton-nlp/SWE-bench_Verified",
@@ -82,6 +90,18 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
     expect(() =>
       assertNoGoldLeak({ note: raw.patch }, raw),
     ).toThrow(/anti-leakage/);
+    expect(() =>
+      assertNoGoldLeak({ note: "run astropy/modeling/tests/test_separable.py::test_nested" }, raw),
+    ).toThrow(/anti-leakage/);
+    expect(() =>
+      buildHeadlessDockerArgs({
+        instance: sanitized,
+        doppoDistHostDir: "/tmp/doppo-dist",
+        taskPayloadHostFile: "/tmp/task.json",
+        outputPatchHostDir: "/tmp/out",
+        containerRepoDir: "/testbed; rm -rf /",
+      }),
+    ).toThrow(/invalid containerRepoDir/);
 
     const dockerArgs = buildHeadlessDockerArgs({
       instance: sanitized,
@@ -104,7 +124,18 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
       schemaVersion: 1,
       dataset: "princeton-nlp/SWE-bench_Verified",
       version: "test-v1",
-      instanceIds: ["repo__a-1", "repo__b-2", "repo__c-3"],
+      instanceIds: [
+        "repo__a-1",
+        "repo__b-2",
+        "repo__c-3",
+        "repo__d-4",
+        "repo__e-5",
+        "repo__f-6",
+        "repo__g-7",
+        "repo__h-8",
+        "repo__i-9",
+        "repo__j-10",
+      ],
     });
     const subset: LoadedSweBenchSubset = {
       manifest: subsetManifest,
@@ -186,8 +217,9 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
       },
     });
     expect(summary.skippedResumed).toBe(1);
-    expect(summary.executedNow).toBe(2);
-    expect(executedSecond).toEqual(["repo__b-2", "repo__c-3"]);
+    expect(summary.executedNow).toBe(9);
+    expect(executedSecond[0]).toBe("repo__b-2");
+    expect(executedSecond).not.toContain("repo__a-1");
 
     // Verify official grading command builder delegates externally
     const officialCmd = buildExternalGradingCommand({
@@ -212,7 +244,16 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
       subset,
       externalReport: {
         resolved_ids: ["repo__a-1", "repo__b-2"],
-        unresolved_ids: ["repo__c-3"],
+        unresolved_ids: [
+          "repo__c-3",
+          "repo__d-4",
+          "repo__e-5",
+          "repo__f-6",
+          "repo__g-7",
+          "repo__h-8",
+          "repo__i-9",
+          "repo__j-10",
+        ],
         error_ids: [],
         empty_patch_ids: [],
       },
@@ -227,12 +268,29 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
           "repo__a-1": { resolved: true },
           "repo__b-2": { resolved: false },
           "repo__c-3": { resolved: true },
+          "repo__d-4": { resolved: false },
+          "repo__e-5": { resolved: false },
+          "repo__f-6": { resolved: false },
+          "repo__g-7": { resolved: false },
+          "repo__h-8": { resolved: false },
+          "repo__i-9": { resolved: false },
+          "repo__j-10": { resolved: false },
         },
       },
       graderBackend: "sb-cli",
       modelNameOrPath: "doppo/mock-after",
       telemetryByInstanceId: telemetry,
     });
+
+    // Fail-closed when external grading JSON contains foreign IDs outside subset
+    expect(() =>
+      importExternalGradingReport({
+        subset,
+        externalReport: { resolved_ids: ["foreign__unknown-999"] },
+        graderBackend: "official-harness",
+        modelNameOrPath: "doppo/foreign",
+      }),
+    ).toThrow(/outside subset/);
 
     expect(prevReport.subsetHash).toBe(subset.subsetHash);
     expect(prevReport.instances[0]?.tokens).toEqual({
@@ -246,7 +304,7 @@ describe("Theme 6: SWE-bench Verified fixed-subset adapter", () => {
     expect(flips.regressions).toEqual(["repo__b-2"]);
     expect(flips.fixes).toEqual(["repo__c-3"]);
     expect(flips.unchangedPass).toEqual(["repo__a-1"]);
-    expect(flips.unchangedFail).toEqual([]);
+    expect(flips.unchangedFail).toHaveLength(7);
 
     // Fail-closed on subsetHash mismatch
     const otherSubset: LoadedSweBenchSubset = {

@@ -21,20 +21,29 @@ import {
 const require = createRequire(import.meta.url);
 let cachedTs: typeof ts | null | undefined;
 
-function loadTypeScript(): typeof ts {
+function tryLoadTypeScript(): typeof ts | null {
   if (cachedTs !== undefined) {
-    if (!cachedTs) throw new Error("typescript compiler API is unavailable");
     return cachedTs;
   }
   try {
     cachedTs = require("typescript") as typeof ts;
     return cachedTs;
-  } catch (err) {
+  } catch {
     cachedTs = null;
-    throw new Error(
-      `typescript compiler API failed to load: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    return null;
   }
+}
+
+function loadTypeScript(): typeof ts {
+  const lib = tryLoadTypeScript();
+  if (!lib) {
+    throw new Error("typescript compiler API is unavailable");
+  }
+  return lib;
+}
+
+export function isTypeScriptParserAvailable(): boolean {
+  return tryLoadTypeScript() !== null;
 }
 
 const TS_JS_EXTS = new Set([
@@ -279,20 +288,34 @@ function parseTsJsFile(
           (tsLib.isArrowFunction(init) || tsLib.isFunctionExpression(init));
         if (!exported && !isFnExpr) continue;
         const dStart = decl.getStart(sf);
-        const bodyStart =
-          init && (tsLib.isArrowFunction(init) || tsLib.isFunctionExpression(init))
-            ? init.body.getStart(sf)
-            : undefined;
+        const typeText = decl.type
+          ? `: ${cleanSignature(content.slice(decl.type.getStart(sf), decl.type.getEnd()), 80)}`
+          : "";
+        let sig: string;
+        if (
+          isFnExpr &&
+          init &&
+          (tsLib.isArrowFunction(init) || tsLib.isFunctionExpression(init))
+        ) {
+          sig = cleanSignature(
+            `${exported ? "export " : ""}const ${extractSignatureHeader(content, dStart, init.body.getStart(sf), decl.getEnd())}`,
+            120,
+          );
+        } else {
+          // Non-function const/let/var: emit name + optional type annotation ONLY
+          // (never slice initializer literals/values into signatures).
+          sig = cleanSignature(
+            `${exported ? "export " : ""}const ${decl.name.text}${typeText}`,
+            120,
+          );
+        }
         addDef({
           name: decl.name.text,
           kind: isFnExpr ? "function" : "const",
           exported,
           line: lineOf(dStart),
           endLine: lineOf(decl.getEnd()),
-          signature: cleanSignature(
-            `${exported ? "export " : ""}const ${extractSignatureHeader(content, dStart, bodyStart, decl.getEnd())}`,
-            120,
-          ),
+          signature: sig,
         });
       }
     }
@@ -586,12 +609,25 @@ export class RepoSymbolIndex {
         `${entry.relPath} (refs:${entry.incomingRefs}${tag})`,
       ];
       for (const def of entry.definitions.slice(0, 12)) {
-        fileLines.push(`  L${def.line}: ${def.signature}`);
+        const candidateLine = `  L${def.line}: ${def.signature}`;
+        const tentativeBlock = [...fileLines, candidateLine].join("\n");
+        const tentativeFull =
+          lines.length > 0 ? `${lines.join("\n")}\n${tentativeBlock}` : tentativeBlock;
+        if (estimateStringTokens(tentativeFull) > budget) {
+          break;
+        }
+        fileLines.push(candidateLine);
       }
       const block = fileLines.join("\n");
       const candidateText = lines.length > 0 ? `${lines.join("\n")}\n${block}` : block;
       const candidateTokens = estimateStringTokens(candidateText);
-      if (candidateTokens > budget && lines.length > 0) {
+      if (candidateTokens > budget) {
+        if (lines.length === 0) {
+          const trimmedHeader = `${entry.relPath} (refs:${entry.incomingRefs}${tag})`.slice(0, Math.max(64, budget * 2));
+          lines.push(trimmedHeader);
+          included.push({ ...entry, definitions: [] });
+          usedTokens = estimateStringTokens(trimmedHeader);
+        }
         break;
       }
       lines.push(block);
