@@ -267,6 +267,8 @@ export function buildResumeHandoff(args: {
   scratchpad: string;
   fileChanges: readonly FileChangeRecord[];
   recentAssistantText: string | null;
+  /** Compact MemTrace anchors (`trace ID + 1-line summary`) retained across compaction. */
+  traceAnchors?: readonly string[];
 }): string {
   const done: string[] = [];
   const next: string[] = [];
@@ -294,10 +296,16 @@ export function buildResumeHandoff(args: {
     );
   }
 
+  const anchorLines =
+    args.traceAnchors && args.traceAnchors.length > 0
+      ? ["### Task Memory Anchors (詳細は trace ID で取得)", ...args.traceAnchors.map((a) => `- ${a}`)]
+      : [];
+
   return [
     COMPACTION_RESUME_HEADING,
     "### 圧縮直前までに完了した作業",
     ...(done.length > 0 ? done : ["- (記録なし)"]),
+    ...anchorLines,
     "### 次に実行すべき具体的なアクション",
     ...next,
   ].join("\n");

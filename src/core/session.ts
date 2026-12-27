@@ -100,6 +100,8 @@ export class Session implements SessionState {
   activeSkill: ActiveSkill | null = null;
   /** Deterministic crash-recovery context injected at the tail on resume. */
   recoveryContext = "";
+  /** Persistent task-memory tail context (fresh traces, notebook, scoped lessons). */
+  taskMemoryContext = "";
   fileChanges: FileChangeRecord[] = [];
   totalUsage: TurnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   lastTurn = 0;
@@ -200,6 +202,11 @@ export class Session implements SessionState {
     this.recoveryContext = typeof content === "string" ? content : "";
   }
 
+  /** Attaches or clears persistent task-memory context for tail injection. */
+  setTaskMemoryContext(content: string): void {
+    this.taskMemoryContext = typeof content === "string" ? content : "";
+  }
+
   /**
    * /clear semantics: wipe the conversation history and token aggregates while
    * keeping settings-independent state (scratchpad, GOAL, staged file changes,
@@ -217,6 +224,7 @@ export class Session implements SessionState {
     // the fresh conversation.
     this.partialReads.clear();
     this.recoveryContext = "";
+    this.taskMemoryContext = "";
     this.verification.resetForClear();
   }
 
@@ -240,6 +248,7 @@ export class Session implements SessionState {
     next.extraDirs = [...this.extraDirs];
     next.activeSkill = this.activeSkill ? { ...this.activeSkill } : null;
     next.recoveryContext = this.recoveryContext;
+    next.taskMemoryContext = this.taskMemoryContext;
     next.fileChanges = this.fileChanges.map((f) => ({ ...f }));
     next.totalUsage = { ...this.totalUsage };
     next.lastTurn = this.lastTurn;
@@ -350,6 +359,7 @@ export class Session implements SessionState {
     this.readTracker.clear();
     this.partialReads.clear();
     this.recoveryContext = "";
+    this.taskMemoryContext = "";
     this.verification.resetForClear();
   }
 

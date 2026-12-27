@@ -490,6 +490,16 @@ export class RecoveryContextProvider implements ContextProvider {
   }
 }
 
+export class TaskMemoryContextProvider implements ContextProvider {
+  readonly name = "task-memory";
+
+  provide(session: SessionState): string | null {
+    const content = session.taskMemoryContext?.trim();
+    if (!content) return null;
+    return content;
+  }
+}
+
 export class ContextManager {
   private readonly maxOutputChars: number;
   private readonly providers: ContextProvider[];
@@ -506,6 +516,7 @@ export class ContextManager {
         new MemoryContextProvider(),
         new SkillContextProvider(),
         new RecoveryContextProvider(),
+        new TaskMemoryContextProvider(),
       ];
   }
 
