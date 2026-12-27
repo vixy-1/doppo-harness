@@ -48,6 +48,18 @@ import {
   safeRemoveTree,
   sha256File,
 } from "./workspace-sync.js";
+import type { FreezeVerificationInput } from "./verification-freeze.js";
+import {
+  commitWorktreeChanges,
+  createDisposableWorktree,
+  isPathWithinWriteScope,
+  normalizeWriteScope,
+  safeRemoveDisposableWorktree,
+  wrapRegistryWithWriteScope,
+  type DisposableWorktreeHandle,
+  type WorkerCoordinator,
+  type WorkerIsolationMode,
+} from "./worker-coordinator.js";
 
 export const WORKER_DEFAULT_MAX_STEPS = 12;
 export const WORKER_MAX_STEPS_CAP = 20;
@@ -69,10 +81,20 @@ export const WORKER_SYSTEM_PROMPT = [
 export interface WorkerSubagentRequest {
   task: string;
   focus?: string;
-  /** Apply net file changes back to parentRootDir (default true). */
+  /** Apply net file changes back to parentRootDir (default true in shadow mode; ignored in worktree mode where main integrates). */
   applyChanges?: boolean;
   /** Turn cap; defaults to 12 and is clamped to 20. */
   maxSteps?: number;
+  /** Isolation mode: "worktree" (dedicated git worktree + branch) or "shadow" (default). */
+  isolation?: WorkerIsolationMode;
+  /** Allowed workspace-relative paths/globs mechanically enforced inside the worker. */
+  writeScope?: string[];
+  /** Worker IDs that must finish cleanly before this worker runs. */
+  dependsOn?: string[];
+  /** Optional explicit worker ID for dependency ordering. */
+  workerId?: string;
+  /** Optional frozen verification enforced inside the worker run. */
+  frozenVerification?: FreezeVerificationInput;
 }
 
 export type WorkerSubagentStatus =
@@ -111,10 +133,18 @@ export interface WorkerSubagentResult extends ToolExecutionResult {
   conflicts: WorkerSubagentConflict[];
   /** True when net changes were applied to parentRootDir. */
   applied: boolean;
+  /** Worker ID assigned to this run. */
+  workerId?: string;
+  /** Isolation mode used ("shadow" | "worktree"). */
+  isolation?: WorkerIsolationMode;
+  /** Dedicated worker branch name in worktree mode (main integrates explicitly). */
+  branch?: string;
+  /** Committed SHA on the worker branch in worktree mode. */
+  commitSha?: string;
 }
 
 export interface WorkerSubagentRuntime {
-  /** The parent workspace root cloned into an isolated shadow copy. */
+  /** The parent workspace root cloned into an isolated shadow copy or worktree. */
   parentRootDir: string;
   settings: Settings;
   llmClient: LlmClient;
@@ -123,6 +153,8 @@ export interface WorkerSubagentRuntime {
   abortSignal: AbortSignal;
   /** Read-only project memory store exposed to read_memory/search_memory. */
   memoryStore?: ProjectMemoryStore;
+  /** Optional coordinator enforcing mechanical writeScope non-overlap and dependsOn ordering. */
+  coordinator?: WorkerCoordinator;
 }
 
 /**
@@ -539,14 +571,62 @@ export async function runWorkerSubagent(
   runtime: WorkerSubagentRuntime,
   request: WorkerSubagentRequest,
 ): Promise<WorkerSubagentResult> {
-  const id = crypto.randomBytes(3).toString("hex");
   const startedAt = Date.now();
   const parentRootDir = path.resolve(runtime.parentRootDir);
   const maxSteps = resolveWorkerMaxSteps(request.maxSteps);
-  const applyRequested = request.applyChanges !== false;
+  const isolation: WorkerIsolationMode = request.isolation ?? "shadow";
+  const applyRequested = isolation === "worktree" ? false : request.applyChanges !== false;
+
+  // Validate writeScope up front (fail-closed on traversal or invalid patterns).
+  const normScope = normalizeWriteScope(request.writeScope ?? []);
+  if (!normScope.ok) {
+    const msg = `ERROR: invalid writeScope entry "${normScope.invalidEntry}"`;
+    return emptyResult({
+      status: "error",
+      output: msg,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      turns: 0,
+      durationMs: Date.now() - startedAt,
+      report: msg,
+    });
+  }
+  const writeScope = normScope.patterns;
+
+  let slotRelease:
+    | ((outcome: { ok: boolean; branch?: string; commitSha?: string }) => void)
+    | undefined;
+  let id = request.workerId?.trim() || crypto.randomBytes(3).toString("hex");
+
+  if (runtime.coordinator) {
+    const acquired = await runtime.coordinator.acquireSlot({
+      ...(request.workerId ? { workerId: request.workerId } : { workerId: id }),
+      writeScope,
+      ...(request.dependsOn ? { dependsOn: request.dependsOn } : {}),
+    });
+    if (!acquired.ok) {
+      const msg = `ERROR: worker launch blocked (${acquired.code}): ${acquired.detail}`;
+      return {
+        ...emptyResult({
+          status: "error",
+          output: msg,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          turns: 0,
+          durationMs: Date.now() - startedAt,
+          report: msg,
+        }),
+        workerId: id,
+        isolation,
+      };
+    }
+    id = acquired.workerId;
+    slotRelease = acquired.release;
+  }
+
   runtime.reporter?.subagentStart?.({ id, task: request.task });
 
   let shadowDir: string | undefined;
+  let worktreeHandle: DisposableWorktreeHandle | undefined;
+  let slotOutcome: { ok: boolean; branch?: string; commitSha?: string } = { ok: false };
   // Declared outside the outer try so an exception during post-loop work
   // (hashTree / apply / reporting) cannot zero out consumed token usage.
   let session: Session | undefined;
@@ -557,19 +637,31 @@ export async function runWorkerSubagent(
   };
   let accumulatedTurns = 0;
   try {
-    shadowDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-worker-"));
-    copyTree(parentRootDir, shadowDir, {
-      // copyTree already skips .git, dist, .harness-backups, logs, and links
-      // node_modules; `data` is skipped explicitly as it is not in the
-      // workspace-sync exclusion list.
-      excludeAbsRoots: [path.join(parentRootDir, "data")],
-    });
-    const before = hashTree(shadowDir);
+    let workerRootDir: string;
+    let before: Map<string, string> | undefined;
+
+    if (isolation === "worktree") {
+      worktreeHandle = createDisposableWorktree(parentRootDir, id);
+      workerRootDir = worktreeHandle.worktreeDir;
+    } else {
+      shadowDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-worker-"));
+      copyTree(parentRootDir, shadowDir, {
+        // copyTree already skips .git, dist, .harness-backups, logs, and links
+        // node_modules; `data` is skipped explicitly as it is not in the
+        // workspace-sync exclusion list.
+        excludeAbsRoots: [path.join(parentRootDir, "data")],
+      });
+      before = hashTree(shadowDir);
+      workerRootDir = shadowDir;
+    }
 
     session = new Session();
     const promptLines = [`タスク: ${request.task.trim()}`];
     if (request.focus && request.focus.trim()) {
       promptLines.push("", "フォーカス:", request.focus.trim());
+    }
+    if (writeScope.length > 0) {
+      promptLines.push("", `許可された変更範囲 (writeScope): ${writeScope.join(", ")}`);
     }
     session.push({ role: "user", content: promptLines.join("\n") });
 
@@ -578,7 +670,7 @@ export async function runWorkerSubagent(
       system_prompt: WORKER_SYSTEM_PROMPT,
       max_steps: maxSteps,
       auto_compaction: false,
-      // The worker edits a disposable copy, so bash approval prompts meant for
+      // The worker edits a disposable copy/worktree, so bash approval prompts meant for
       // the parent workspace would only block it.
       bash_approval: "never",
     };
@@ -586,6 +678,11 @@ export async function runWorkerSubagent(
     const childLogger = runtime.logger.forSubagent
       ? runtime.logger.forSubagent(`worker-${id}`)
       : runtime.logger;
+
+    const workerRegistry = wrapRegistryWithWriteScope(
+      createWorkerRegistry(),
+      writeScope,
+    );
 
     let status: WorkerSubagentStatus;
     let turns: number;
@@ -596,9 +693,9 @@ export async function runWorkerSubagent(
       const loopResult = await runAgentLoop({
         session,
         settings: childSettings,
-        rootDir: shadowDir,
+        rootDir: workerRootDir,
         llmClient: runtime.llmClient,
-        registry: createWorkerRegistry(),
+        registry: workerRegistry,
         contextManager: new ContextManager(),
         logger: childLogger,
         emit: () => {
@@ -607,6 +704,9 @@ export async function runWorkerSubagent(
         abortSignal: runtime.abortSignal,
         ...(runtime.memoryStore !== undefined
           ? { memoryStore: runtime.memoryStore }
+          : {}),
+        ...(request.frozenVerification !== undefined
+          ? { frozenVerification: request.frozenVerification }
           : {}),
         finalTurnWrapUpPrompt: WORKER_FINAL_WRAP_UP_PROMPT,
       });
@@ -635,17 +735,95 @@ export async function runWorkerSubagent(
       report = `ERROR: ${loopError}\n${report}`;
     }
 
-    const after = hashTree(shadowDir);
-    const diff = diffSnapshots(before, after);
+    if (isolation === "worktree" && worktreeHandle) {
+      let commitSha: string | undefined;
+      let changedFiles: string[] = [];
+      let conflicts: WorkerSubagentConflict[] = [];
+      if (status === "completed") {
+        const committed = commitWorktreeChanges({
+          worktreeDir: worktreeHandle.worktreeDir,
+          writeScope,
+          commitMessage: `worker(${id}): ${request.task.trim().slice(0, 72)}`,
+        });
+        if (committed.ok) {
+          commitSha = committed.commitSha;
+          changedFiles = committed.changedFiles;
+        } else if (committed.reason === "write_scope_violation") {
+          changedFiles = committed.changedFiles;
+          for (const v of committed.violations ?? []) {
+            conflicts.push({
+              path: v,
+              reason: `write_scope_violation: outside [${writeScope.join(", ")}]`,
+            });
+          }
+        }
+      }
+      const changes: WorkerFileChange[] = changedFiles.map((p) => ({
+        path: p,
+        status: "modified",
+      }));
+      const ok = status === "completed" && conflicts.length === 0;
+      slotOutcome = {
+        ok,
+        branch: worktreeHandle.branch,
+        ...(commitSha !== undefined ? { commitSha } : {}),
+      };
+      const durationMs = Date.now() - startedAt;
+      runtime.reporter?.subagentEnd?.({ id, status, turns, usage, durationMs });
+      const outputLines = [
+        `[worker id=${id} isolation=worktree status=${status} branch=${worktreeHandle.branch}${commitSha ? ` commit=${commitSha.slice(0, 12)}` : ""} turns=${turns} ${durationMs}ms integration=main-only]`,
+        ...(changedFiles.length > 0
+          ? [`changed files: ${changedFiles.join(", ")}`]
+          : ["changed files: (none)"]),
+        ...conflicts.map((c) => `conflict: ${c.path} (${c.reason})`),
+        "",
+        "report:",
+        report,
+      ];
+      return {
+        ok,
+        output: outputLines.join("\n"),
+        usage,
+        status,
+        turns,
+        durationMs,
+        report,
+        changes,
+        changedFiles,
+        appliedFiles: [],
+        deletedFiles: [],
+        conflicts,
+        applied: false,
+        workerId: id,
+        isolation: "worktree",
+        branch: worktreeHandle.branch,
+        ...(commitSha !== undefined ? { commitSha } : {}),
+      };
+    }
+
+    const after = hashTree(shadowDir!);
+    const diff = diffSnapshots(before!, after);
+
+    // Enforce writeScope post-hoc on shadow diffs too (catches bash writes outside scope).
+    const scopeViolations: WorkerSubagentConflict[] =
+      writeScope.length > 0
+        ? diff.changedFiles
+            .filter((f) => !isPathWithinWriteScope(f, writeScope))
+            .map((p) => ({
+              path: p,
+              reason: `write_scope_violation: outside [${writeScope.join(", ")}]`,
+            }))
+        : [];
 
     // Strictly refuse to auto-apply partial/unverified edits when the worker
-    // failed to complete cleanly (e.g. max_steps, aborted, or error).
-    const canApply = applyRequested && status === "completed";
+    // failed to complete cleanly (e.g. max_steps, aborted, or error) or violated writeScope.
+    const canApply =
+      applyRequested && status === "completed" && scopeViolations.length === 0;
     let appliedFiles: string[] = [];
     let deletedFiles: string[] = [];
-    let conflicts: WorkerSubagentConflict[] = [];
+    let conflicts: WorkerSubagentConflict[] = [...scopeViolations];
     if (canApply) {
-      const result = applyShadowChanges(parentRootDir, shadowDir, diff, before);
+      const result = applyShadowChanges(parentRootDir, shadowDir!, diff, before!);
       appliedFiles = result.appliedFiles;
       deletedFiles = result.deletedFiles;
       conflicts = result.conflicts;
@@ -675,8 +853,14 @@ export async function runWorkerSubagent(
       report,
     });
 
+    const ok =
+      status === "completed" &&
+      scopeViolations.length === 0 &&
+      (!applyRequested || conflicts.length === 0);
+    slotOutcome = { ok };
+
     return {
-      ok: status === "completed" && (!applyRequested || conflicts.length === 0),
+      ok,
       output,
       usage,
       status,
@@ -689,6 +873,8 @@ export async function runWorkerSubagent(
       deletedFiles,
       conflicts,
       applied,
+      workerId: id,
+      isolation: "shadow",
     };
   } catch (err) {
     const message = errorText(err);
@@ -727,15 +913,21 @@ export async function runWorkerSubagent(
       conflicts: [],
       report,
     });
-    return emptyResult({
-      status: "error",
-      output,
-      usage: accumulatedUsage,
-      turns: accumulatedTurns,
-      durationMs,
-      report,
-    });
+    return {
+      ...emptyResult({
+        status: "error",
+        output,
+        usage: accumulatedUsage,
+        turns: accumulatedTurns,
+        durationMs,
+        report,
+      }),
+      workerId: id,
+      isolation,
+    };
   } finally {
+    slotRelease?.(slotOutcome);
+    if (worktreeHandle) safeRemoveDisposableWorktree(worktreeHandle);
     if (shadowDir) safeRemoveTree(shadowDir);
   }
 }

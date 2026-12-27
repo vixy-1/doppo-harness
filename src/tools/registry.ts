@@ -82,6 +82,10 @@ export type SpawnWorkerFn = (req: {
   focus?: string;
   applyChanges?: boolean;
   maxSteps?: number;
+  isolation?: "worktree" | "shadow";
+  writeScope?: string[];
+  dependsOn?: string[];
+  workerId?: string;
 }) => Promise<ToolExecutionResult>;
 
 export interface HarnessTool<TInput = unknown> {

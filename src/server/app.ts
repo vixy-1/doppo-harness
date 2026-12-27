@@ -34,6 +34,7 @@ import {
   runWorkerSubagent,
   type WorkerSubagentRequest,
 } from "../core/worker-subagent.js";
+import { WorkerCoordinator } from "../core/worker-coordinator.js";
 import { ContextManager } from "../core/context-manager.js";
 import { createAiSdkLlmClient, type LlmClient } from "../core/llm-client.js";
 import {
@@ -2400,6 +2401,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
           activity.endSubagent();
         }
       };
+      const workerCoordinator = new WorkerCoordinator("reject");
       const spawnWorker = async (req: WorkerSubagentRequest) => {
         activity.beginSubagent();
         try {
@@ -2412,6 +2414,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
               ...(reporter ? { reporter } : {}),
               abortSignal: controller.signal,
               memoryStore,
+              coordinator: workerCoordinator,
             },
             req,
           );
