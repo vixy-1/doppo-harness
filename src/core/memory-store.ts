@@ -32,7 +32,8 @@ export type MemoryTag =
   | "gotcha"
   | "command"
   | "decision"
-  | "architecture";
+  | "architecture"
+  | "rubric";
 
 export const MEMORY_TAGS: readonly MemoryTag[] = [
   "user",
@@ -41,6 +42,7 @@ export const MEMORY_TAGS: readonly MemoryTag[] = [
   "command",
   "decision",
   "architecture",
+  "rubric",
 ] as const;
 
 export type MemoryWriteResult =

@@ -136,6 +136,24 @@ export type LogEntry = { subagentId?: string } & (
       detail?: string;
     }
   | {
+      type: "behavioral_rubric";
+      timestamp: string;
+      turn?: number;
+      id: string;
+      title: string;
+      scope: "project" | "global";
+      topic: string;
+      goal: string;
+      appliesWhen: string;
+      boundary: string;
+      evidence: string;
+      structural: string;
+      guidance: string;
+      selected: "structural" | "guidance" | "both";
+      rationale: string;
+      complete: boolean;
+    }
+  | {
       type: "session_end";
       timestamp: string;
       reason:
