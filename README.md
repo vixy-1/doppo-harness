@@ -22,7 +22,38 @@ Vercel AI SDK Core + Hono 製で、ブラウザ UI から複数のクラウド�
   - Playwright MCP（`@playwright/mcp`）に対応し、入力欄下部の **`Playwright`** トグルから 1 クリックで ON/OFF（ブラウザ不要時は OFF でトークン節約）。
 - **シャドウワークスペース（APPROVAL / AUTO APPLY）**
   - 選択したローカルフォルダを `~/workspace/doppo-workspace/` の staging へ複製（`node_modules` はジャンクション/シンボリックリンク共有）し、ファイル編集ツール（`write_file` / `edit_file` / `apply_patch`）による変更を本番ファイルへ直接反映せず差分レビュー（Accept / Reject）または自動反映できます。
-  - ※ **注意**: シャドウワークスペースによる分離はファイル編集ツールにのみ適用され、`bash` ツール（PowerShell / sh）は OS 上で直接実行されるため隔離されません。代わりに `bash_approval`（既定 `dangerous`、`always` / `never` 切替可）により、ワークスペース外への書き込み・`rm -rf`・`git push`・`curl | sh`・`npm publish`・システム/レジストリ操作などの危険パターン実行前にブラウザ上で承認ダイアログを表示します。
+  - ホスト実行リスクが高いファイル（`package.json`、lockfile、CI/Git フック、設定ファイル等）は `AUTO APPLY` 時も自動適用せず保留されます。
+  - `bash` / `start_background_process` は **Linux では OS レベル隔離（`bwrap` + `cgroup v2`）** 内で実行され、ワークスペース外 FS・`.git` 書き込み・デフォルトのネットワーク通信を遮断します。非 Linux 環境では既定 fail-closed（実行拒否）で、`DOPPO_ALLOW_UNSANDBOXED=1` の明示 opt-in 時のみ警告付きで非隔離実行を許可します（詳細は「対応プラットフォームと OS 隔離」を参照）。あわせて `bash_approval`（既定 `dangerous`、`always` / `never` 切替可）により危険コマンド実行前にブラウザ上で承認ダイアログを表示します。
+
+## 対応プラットフォームと OS 隔離（Sandbox）
+
+| プラットフォーム | `bash` 系の既定動作 | 推奨運用 |
+| --- | --- | --- |
+| **Linux（ネイティブ）** | **完全対応**: `bwrap`（bubblewrap）+ `cgroup v2` による OS レベル隔離（FS 隔離・`.git` 読み取り専用・ネットワーク default-deny）を常に適用 | そのまま利用（`bwrap` が利用不可の場合は fail-closed で停止） |
+| **Windows（WSL2）** | **推奨**: WSL2（Linux カーネル）上で上記 Linux 隔離を利用可能 | **Windows では WSL2 上での実行を強く推奨** |
+| **Windows（ネイティブ）** | **既定 fail-closed**: OS レベル隔離が使えないため `bash` / `start_background_process` を拒否 | WSL2 を利用。やむを得ない場合のみ明示 opt-in |
+| **macOS** | **既定 fail-closed**: Linux `bwrap` 隔離が使えないため `bash` / `start_background_process` を拒否 | やむを得ない場合のみ明示 opt-in |
+
+### 非 Linux での明示 opt-in（非隔離実行）
+
+Windows（ネイティブ）または macOS で `bash` / `start_background_process` を使う必要がある場合は、起動時の環境変数 **`DOPPO_ALLOW_UNSANDBOXED=1`**（厳密に `"1"` のみ有効、既定は無効）を明示的に設定してください。
+
+```bash
+# macOS / 非 Linux POSIX シェル
+DOPPO_ALLOW_UNSANDBOXED=1 doppo
+```
+
+```powershell
+# Windows PowerShell（通常は WSL2 上での実行を推奨）
+$env:DOPPO_ALLOW_UNSANDBOXED="1"
+doppo
+```
+
+- **非隔離実行のリスクと維持される保護**:
+  - `DOPPO_ALLOW_UNSANDBOXED=1` を有効化すると、ファイルシステム・ネットワーク・プロセスツリーの **OS レベル強制隔離は無効** になり、`bash` 系コマンドはホストのシェル（Windows: `powershell.exe`、macOS: `/bin/sh`）で直接実行されます。信頼できるワークスペース・モデル以外では有効化しないでください。
+  - 有効時は **起動時（端末出力 + `~/.doppo/logs/startup-warnings.jsonl`）** および **`bash` / `start_background_process` の実行ごと（ツール出力先頭・標準エラー警告・セッション JSONL の `gate_decision`）** に警告を記録します。
+  - opt-in が有効であっても、アプリ層のセキュリティ保護（許可リスト方式の環境変数フィルタ、`DOPPO_*` 遮断、実行ごとの一時 `HOME`/`TMPDIR` 分離、`bash_approval`・`git config` 危険コマンドゲート、`read_url` ネットワーク default-deny、execution-risk ファイルの自動適用保留）はすべて維持されます。また、stdio MCP サーバーは非 Linux では引き続き fail-closed（隔離なし起動不可）のままです。
+  - **Linux 環境では `DOPPO_ALLOW_UNSANDBOXED=1` を設定しても無視され、常に OS レベル隔離が優先されます**（Linux で `bwrap` が見つからない場合も非隔離へフォールバックせず fail-closed で停止します）。
 
 ## クイックスタート
 
@@ -77,6 +108,10 @@ npm test           # 通常の回帰テスト
 通常のテストは、ツールの失敗後の継続、停止と再送信、履歴の整合性、作業コピーの反映・復元を中心に、API キーなしで実行できます。回帰テストは実行経路ごとにまとめ、同じ動作を複数の層で重ねて検証する必要があるかを確認してから追加します。
 
 ## 更新履歴
+
+### v0.6.5
+- **破壊的変更（非 Linux 環境での既定 fail-closed）**: Linux OS レベル隔離（`bwrap` + `cgroup v2`）が利用できない非 Linux 環境（Windows ネイティブ / macOS）では、`bash` / `start_background_process` の非隔離実行を既定で拒否（fail-closed）するように変更しました。
+- **非 Linux 向け明示 opt-in（`DOPPO_ALLOW_UNSANDBOXED=1`）**: 環境変数 `DOPPO_ALLOW_UNSANDBOXED=1` を明示設定した場合に限り、起動時（`startup-warnings.jsonl`）および各 `bash` 系実行ごと（ツール出力・警告ログ・セッション JSONL `gate_decision`）に警告を残したうえで非隔離実行を許可します。Windows 環境では OS 隔離が機能する **WSL2 上での実行を強く推奨** します。Linux 環境では本環境変数を無視し、常に OS 隔離（および `bwrap` 不在時の fail-closed）を維持します。
 
 ### v0.6.2
 - **ブラウザ UI 刷新（`horizon-night` 既定テーマ）**: 依存パッケージ追加なしの WebGL2 マルチパス HDR 大気ホライズン描画（3段異方性 Kawase 光学ボケ・ACES Filmic トーンマップ・ワークスペース中央追従インディゴ光）を導入し、`sky-twilight` / `sky-day` 切替やカスタム壁紙（`data/theme/custom.css`）とも両立。
