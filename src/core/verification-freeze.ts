@@ -1279,3 +1279,135 @@ export class VerificationFreezeController {
     return next;
   }
 }
+
+/**
+ * Drains pending audit entries from `controller` and writes them to `logger`.
+ */
+export async function flushVerificationAuditEntries(
+  controller: VerificationFreezeController,
+  writeLog: (entry: { type: "verification_freeze" } & VerificationFreezeAuditEntry) => Promise<void>,
+  turn?: number,
+): Promise<void> {
+  for (const entry of controller.drainPendingAuditEntries()) {
+    await writeLog({
+      type: "verification_freeze",
+      ...entry,
+      ...(turn !== undefined && entry.turn === undefined ? { turn } : {}),
+    });
+  }
+}
+
+/**
+ * Initializes run-start freeze state (locks any pre-existing goal contract and
+ * freezes any harness-supplied `frozenVerification` before turn 1).
+ */
+export async function initializeRunVerification(params: {
+  controller: VerificationFreezeController;
+  goalVerificationContract: string;
+  frozenVerification?: FreezeVerificationInput;
+  rootDir: string;
+  bashApprovalMode: BashApprovalMode;
+  extraDirs?: readonly string[];
+  doppoHome?: string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (params.goalVerificationContract.trim().length > 0) {
+    params.controller.lockGoalContract(
+      "harness",
+      params.goalVerificationContract,
+      0,
+    );
+  }
+  if (!params.frozenVerification) {
+    return { ok: true };
+  }
+  const preFreeze = await params.controller.freeze(
+    {
+      ...params.frozenVerification,
+      source: params.frozenVerification.source ?? "harness",
+    },
+    params.rootDir,
+    {
+      bashApprovalMode: params.bashApprovalMode,
+      ...(params.extraDirs ? { extraDirs: params.extraDirs } : {}),
+      ...(params.doppoHome !== undefined ? { doppoHome: params.doppoHome } : {}),
+      turn: 0,
+    },
+  );
+  if (!preFreeze.ok) {
+    return {
+      ok: false,
+      error: `Frozen verification setup failed (${preFreeze.code}): ${preFreeze.detail}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Handles post-execution verification tracking for a mutating tool call:
+ * - Direct `bash` matching the frozen command updates pass/fail state (and
+ *   returns concise failure summary on failure).
+ * - Any other workspace mutation invalidates any prior pass.
+ */
+export async function applyPostMutationVerification(params: {
+  controller: VerificationFreezeController;
+  toolName: string;
+  parsedArgs: unknown;
+  targetPaths: readonly string[];
+  rawOk: boolean;
+  rawOutput: string;
+  turn: number;
+  durationMs: number;
+  rootDir: string;
+}): Promise<{ ok: boolean; output: string }> {
+  const directBashCmd =
+    params.toolName === "bash" &&
+    params.parsedArgs !== null &&
+    typeof params.parsedArgs === "object" &&
+    !Array.isArray(params.parsedArgs) &&
+    typeof (params.parsedArgs as Record<string, unknown>).command === "string"
+      ? ((params.parsedArgs as Record<string, unknown>).command as string)
+      : null;
+
+  if (
+    directBashCmd !== null &&
+    params.controller.matchesFrozenCommand(directBashCmd)
+  ) {
+    const rec = await params.controller.recordVerificationResult(
+      {
+        command: directBashCmd,
+        ok: params.rawOk,
+        rawOutput: params.rawOutput,
+        turn: params.turn,
+        durationMs: params.durationMs,
+      },
+      params.rootDir,
+    );
+    return {
+      ok: rec.passed,
+      output: !rec.passed && rec.failureSummary ? rec.failureSummary : params.rawOutput,
+    };
+  }
+
+  params.controller.recordWorkspaceMutation(
+    params.toolName,
+    params.targetPaths,
+    params.rootDir,
+    params.turn,
+  );
+  return { ok: params.rawOk, output: params.rawOutput };
+}
+
+export function buildVerificationGateNudge(
+  retry: number,
+  maxRetries: number,
+  detail: string,
+  frozenCommand?: string,
+): string {
+  return [
+    `[Verification Freeze Gate ${retry}/${maxRetries}]`,
+    detail,
+    frozenCommand
+      ? `凍結済み検証コマンド ${JSON.stringify(frozenCommand)} を再実行し、現在のファイル内容で通過してから完了してください（検証条件の緩和は禁止）。`
+      : "検証仕様を再凍結し、現在のファイル内容で通過してから完了してください。",
+  ].join("\n");
+}

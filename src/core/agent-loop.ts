@@ -67,6 +67,14 @@ import {
   formatReuseSkippedNote,
 } from "./decision-reuse.js";
 import {
+  applyPostMutationVerification,
+  buildVerificationGateNudge,
+  flushVerificationAuditEntries,
+  initializeRunVerification,
+  MAX_VERIFICATION_STALE_RETRIES,
+  type FreezeVerificationInput,
+} from "./verification-freeze.js";
+import {
   adaptRegistryForModel,
   applyEditFormatToProfile,
   filterRegistryForEditFormat,
@@ -130,6 +138,10 @@ export interface RunAgentLoopParams {
   runAuditor?: RunAuditorFn;
   /** Maximum auditor rejection -> feedback -> retry cycles per run (default 2). */
   maxAuditorRetries?: number;
+  /** Optional verification specification frozen by the harness before turn 1. */
+  frozenVerification?: FreezeVerificationInput;
+  /** Maximum stale/unverified completion retry nudges per run (default 2). */
+  maxVerificationRetries?: number;
   /**
    * Explicitly opt into appending the model-specific static prompt directive to
    * the system prompt. Left `undefined` by default so the system prefix stays
@@ -766,6 +778,37 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     }
   };
   const maxAuditorRetries = Math.max(0, params.maxAuditorRetries ?? 2);
+  const maxVerificationRetries = Math.max(
+    0,
+    params.maxVerificationRetries ?? MAX_VERIFICATION_STALE_RETRIES,
+  );
+  let verificationRetries = 0;
+  const flushVerificationAudit = (auditTurn?: number): Promise<void> =>
+    flushVerificationAuditEntries(session.verification, (e) => logger.write(e), auditTurn);
+
+  const initVerify = await initializeRunVerification({
+    controller: session.verification,
+    goalVerificationContract: session.goal.verificationContract,
+    ...(params.frozenVerification !== undefined
+      ? { frozenVerification: params.frozenVerification }
+      : {}),
+    rootDir,
+    bashApprovalMode: settings.bash_approval,
+    extraDirs: session.extraDirs,
+    ...(doppoHome !== undefined ? { doppoHome } : {}),
+  });
+  await flushVerificationAudit(0);
+  if (!initVerify.ok) {
+    emit({ type: "error", text: initVerify.error });
+    emit({ type: "done" });
+    return {
+      endReason: "error",
+      totalTurns: 0,
+      skippedModelCalls: 0,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      error: initVerify.error,
+    };
+  }
   // Auto-compaction backoff state. Without this, a history that is still over
   // the threshold immediately after a compaction re-summarizes every turn.
   const COMPACTION_COOLDOWN_TURNS = 1;
@@ -1430,6 +1473,50 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           break;
         }
 
+        // Frozen verification completion gate: ensure any frozen verification
+        // spec passed against the live SHA-256 content hashes of all targets.
+        const freshness = await session.verification.verifyPassFreshness(
+          rootDir,
+          turn,
+        );
+        await flushVerificationAudit(turn);
+        if (!freshness.ok) {
+          if (session.goal.status === "done") {
+            session.setGoalState({ status: "working" });
+            emit({ type: "goal-update", goal: session.goal });
+          }
+          if (verificationRetries >= maxVerificationRetries) {
+            const failMsg = `[Verification Freeze] FAIL: 検証未通過/編集後失効のまま上限 (${maxVerificationRetries}) に達しました\n${freshness.detail}`;
+            emit({ type: "error", text: failMsg });
+            endReason = "audit_failed";
+            endError = failMsg;
+            break;
+          }
+          verificationRetries += 1;
+          if (turn >= maxSteps) {
+            emit({
+              type: "notice",
+              text: `[Verification Freeze] FAIL (${verificationRetries}/${maxVerificationRetries}): 最終ターンのため再検証できず終了しました\n${freshness.detail}`,
+            });
+            finishMaxSteps();
+            break;
+          }
+          emit({
+            type: "notice",
+            text: `[Verification Freeze] 通過失効/未検証を検知しました (${verificationRetries}/${maxVerificationRetries}): ${freshness.reason}`,
+          });
+          session.push({
+            role: "user",
+            content: buildVerificationGateNudge(
+              verificationRetries,
+              maxVerificationRetries,
+              freshness.detail,
+              session.verification.getFrozenSpec()?.command,
+            ),
+          });
+          continue;
+        }
+
         // Independent Verification Auditor: when a verification contract is set
         // and this run either mutated the workspace, declared the goal done, or
         // is already in an audit retry cycle, verify empirically before accepting
@@ -1684,23 +1771,35 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
-        if (rawResult.ok) {
+        let effectiveOk = rawResult.ok;
+        let effectiveOutput = rawResult.output;
+        if (!dup.duplicate && isWorkspaceMutatingTool(call.name)) {
+          mutatingToolUsedThisRun = true;
+          dedup.recordMutation(call.name, parsedArgs, turn);
+          const post = await applyPostMutationVerification({
+            controller: session.verification,
+            toolName: call.name,
+            parsedArgs,
+            targetPaths: extractCheckpointTargetPaths(call.name, parsedArgs),
+            rawOk: rawResult.ok,
+            rawOutput: rawResult.output,
+            turn,
+            durationMs: Date.now() - toolStart,
+            rootDir,
+          });
+          effectiveOk = post.ok;
+          effectiveOutput = post.output;
+        }
+        if (effectiveOk) {
           toolSucceededThisRun = true;
           dedup.record(call.name, parsedArgs, turn);
         }
-        // Any workspace-mutating tool (including bash, background processes,
-        // and MCP tools) may have modified state even when it exits non-zero.
-        if (!dup.duplicate && isWorkspaceMutatingTool(call.name)) {
-          if (rawResult.ok) {
-            mutatingToolUsedThisRun = true;
-          }
-          dedup.recordMutation(call.name, parsedArgs, turn);
-        }
+        await flushVerificationAudit(turn);
         return {
           call,
           parsedArgs,
-          ok: rawResult.ok,
-          output: rawResult.output,
+          ok: effectiveOk,
+          output: effectiveOutput,
           durationMs: Date.now() - toolStart,
           deduplicated: dup.duplicate,
           ...(rawResult.usage !== undefined ? { usage: rawResult.usage } : {}),
@@ -2024,6 +2123,46 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           });
 
           if (reuseEval.reuse) {
+            const freezeCheck =
+              await session.verification.checkReuseAgainstFreeze(
+                reuseEval.spec,
+                rootDir,
+                turn,
+              );
+            await flushVerificationAudit(turn);
+            if (!freezeCheck.ok) {
+              metricsDecisionReuseRejections[freezeCheck.reason] =
+                (metricsDecisionReuseRejections[freezeCheck.reason] ?? 0) + 1;
+              await logger.write({
+                type: "decision_reuse",
+                timestamp: new Date().toISOString(),
+                turn,
+                sourceTool: reuseSourceTool,
+                targetTool: "bash",
+                reused: false,
+                reason: freezeCheck.reason,
+              });
+              appendToTailToolMessage(
+                formatReuseSkippedNote(freezeCheck.reason, freezeCheck.detail),
+              );
+              i += 1;
+              continue;
+            }
+
+            const reusedEditedPaths =
+              outcome.meta?.editedFiles && outcome.meta.editedFiles.length > 0
+                ? outcome.meta.editedFiles.map((f) => f.path)
+                : [reuseEval.targetPath];
+            if (session.verification.getStatus() === "none") {
+              await session.verification.autoFreezeOnFirstReuse(
+                reuseEval.spec,
+                reusedEditedPaths,
+                rootDir,
+                turn,
+              );
+              await flushVerificationAudit(turn);
+            }
+
             const bashArgs: { command: string; timeout_ms?: number } = {
               command: reuseEval.spec.command,
               ...(reuseEval.spec.timeout_ms !== undefined
@@ -2048,7 +2187,21 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             );
             const verifyDurationMs = Date.now() - verifyStart;
             dedup.recordMutation("bash", bashArgs, turn);
-            if (bashRaw.ok) {
+            const verifyRec =
+              await session.verification.recordVerificationResult(
+                {
+                  command: reuseEval.spec.command,
+                  ok: bashRaw.ok,
+                  rawOutput: bashRaw.output,
+                  turn,
+                  durationMs: verifyDurationMs,
+                  editedPaths: reusedEditedPaths,
+                },
+                rootDir,
+              );
+            await flushVerificationAudit(turn);
+            const verifyOk = verifyRec.passed;
+            if (verifyOk) {
               toolSucceededThisRun = true;
               mutatingToolUsedThisRun = true;
             } else {
@@ -2059,17 +2212,20 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
               bashRaw.output,
               effectiveMaxToolOutputChars,
             );
+            const modelFacingVerifyOutput = verifyOk
+              ? bashTruncated.text
+              : (verifyRec.failureSummary ?? bashTruncated.text);
             emit({
               type: "tool-end",
               id: verifyCallId,
               name: "bash",
-              output: bashTruncated.text,
-              ok: bashRaw.ok,
+              output: modelFacingVerifyOutput,
+              ok: verifyOk,
               durationMs: verifyDurationMs,
             });
             reporter?.toolEnd?.({
               name: "bash",
-              ok: bashRaw.ok,
+              ok: verifyOk,
               durationMs: verifyDurationMs,
               outputSummary: bashRaw.output,
             });
@@ -2080,11 +2236,11 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
               turn,
               name: "bash",
               args: bashArgsRaw,
-              ok: bashRaw.ok,
+              ok: verifyOk,
               durationMs: verifyDurationMs,
               outputChars: bashRaw.output.length,
               truncated: bashTruncated.truncated,
-              ...(bashRaw.ok ? {} : { error: bashTruncated.text }),
+              ...(verifyOk ? {} : { error: bashTruncated.text }),
             });
             await logger.write({
               type: "decision_reuse",
@@ -2094,12 +2250,12 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
               targetTool: "bash",
               reused: true,
               command: reuseEval.spec.command,
-              ok: bashRaw.ok,
+              ok: verifyOk,
               durationMs: verifyDurationMs,
             });
             await recordAdaptiveToolMetric({
               toolName: "bash",
-              ok: bashRaw.ok,
+              ok: verifyOk,
               output: bashRaw.output,
               durationMs: verifyDurationMs,
               outputChars: bashRaw.output.length,
@@ -2111,13 +2267,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             appendToTailToolMessage(
               formatReusedVerificationBlock(
                 reuseEval.spec.command,
-                bashRaw.ok,
-                bashTruncated.text,
+                verifyOk,
+                modelFacingVerifyOutput,
               ),
             );
 
             if (!abortSignal.aborted) {
-              if (bashRaw.ok) {
+              if (verifyOk) {
                 circuitBreaker.recordSuccess("bash", bashArgs);
                 const breakerState = circuitBreaker.getState();
                 const cs = {

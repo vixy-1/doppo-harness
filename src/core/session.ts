@@ -18,6 +18,7 @@ import {
   type GoalState,
   type GoalStatus,
 } from "./goal-store.js";
+import { VerificationFreezeController } from "./verification-freeze.js";
 
 export interface RenderedMessage {
   role: string;
@@ -106,6 +107,8 @@ export class Session implements SessionState {
   readonly readTracker = new Set<string>();
   /** 1-based inclusive line ranges read from files that were only read partially. */
   private readonly partialReads = new Map<string, Array<[number, number]>>();
+  /** Frozen verification specification and content-hash-bound pass ledger. */
+  verification = new VerificationFreezeController();
 
   push(msg: Msg): void {
     this.messages.push(msg);
@@ -206,6 +209,7 @@ export class Session implements SessionState {
     // stale range map would keep authorizing edits for files never read in
     // the fresh conversation.
     this.partialReads.clear();
+    this.verification.resetForClear();
   }
 
   /** Deep copy for /fork: a genuinely independent thread state. */
@@ -244,6 +248,7 @@ export class Session implements SessionState {
         ranges.map(([from, to]) => [from, to] as [number, number]),
       );
     }
+    next.verification = this.verification.clone();
     return next;
   }
 
