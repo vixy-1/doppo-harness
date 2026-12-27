@@ -30,6 +30,11 @@ import {
   type ToolExecutionResult,
 } from "../tools/registry.js";
 import { createRepoOverviewTool } from "../tools/repo-overview.js";
+import {
+  createFindSymbolTool,
+  createOutlineFileTool,
+  createReferencesOfTool,
+} from "../tools/repo-map.js";
 import { createWriteFileTool } from "../tools/write-file.js";
 import {
   isWithinRoot,
@@ -178,6 +183,9 @@ export function createWorkerRegistry(): ToolRegistry {
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createFindSymbolTool());
+  registry.register(createReferencesOfTool());
+  registry.register(createOutlineFileTool());
   registry.register(createReadMemoryTool());
   registry.register(createSearchMemoryTool());
   // Writable tools confined to the shadow copy by ctx.rootDir.

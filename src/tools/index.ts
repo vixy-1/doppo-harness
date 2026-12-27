@@ -15,6 +15,11 @@ import {
   createFindReferencesTool,
   createGoToDefinitionTool,
 } from "./ts-symbols.js";
+import {
+  createFindSymbolTool,
+  createOutlineFileTool,
+  createReferencesOfTool,
+} from "./repo-map.js";
 import { createScratchpadTool } from "./scratchpad.js";
 import {
   createReadMemoryTool,
@@ -43,6 +48,11 @@ export {
   createFindReferencesTool,
   createGoToDefinitionTool,
 } from "./ts-symbols.js";
+export {
+  createFindSymbolTool,
+  createOutlineFileTool,
+  createReferencesOfTool,
+} from "./repo-map.js";
 export { createSpawnWorkerTool } from "./spawn-worker.js";
 export { createReadImageTool } from "./read-image.js";
 export {
@@ -89,6 +99,9 @@ export function createDefaultRegistry(
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createFindSymbolTool());
+  registry.register(createReferencesOfTool());
+  registry.register(createOutlineFileTool());
   registry.register(createEditFileTool());
   registry.register(createEditRangeTool());
   registry.register(createApplyPatchTool());
@@ -125,6 +138,9 @@ export function createReadOnlyRegistry(): ToolRegistry {
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createFindSymbolTool());
+  registry.register(createReferencesOfTool());
+  registry.register(createOutlineFileTool());
   registry.register(createListDirTool());
   registry.register(createReadImageTool());
   registry.register(createReadUrlTool());
@@ -148,6 +164,9 @@ export function createAuditorRegistry(): ToolRegistry {
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createFindSymbolTool());
+  registry.register(createReferencesOfTool());
+  registry.register(createOutlineFileTool());
   registry.register(createListDirTool());
   registry.register(createBashTool());
   return registry;
@@ -168,6 +187,9 @@ export function createSideQaRegistry(): ToolRegistry {
   registry.register(createFileOutlineTool());
   registry.register(createGoToDefinitionTool());
   registry.register(createFindReferencesTool());
+  registry.register(createFindSymbolTool());
+  registry.register(createReferencesOfTool());
+  registry.register(createOutlineFileTool());
   registry.register(createListDirTool());
   registry.register(createRepoOverviewTool());
   registry.register(createReadMemoryTool());

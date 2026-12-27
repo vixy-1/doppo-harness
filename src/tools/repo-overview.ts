@@ -9,6 +9,7 @@ import {
   type OnGateDecisionFn,
 } from "./safety/pre-tool-gate.js";
 import { evaluateReadGate } from "./safety/sensitive-paths.js";
+import { getRepoSymbolIndex } from "./repo-map.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -40,6 +41,8 @@ const MAX_OUTPUT_CHARS = 16_000;
 const RepoOverviewInputSchema = z.object({
   path: z.string().trim().max(1024).optional(),
   max_depth: z.number().int().min(1).max(20).optional(),
+  focus_files: z.array(z.string().trim().min(1).max(512)).max(20).optional(),
+  token_budget: z.number().int().min(1_024).max(2_048).optional(),
 });
 
 type RepoOverviewInput = z.infer<typeof RepoOverviewInputSchema>;
@@ -245,6 +248,20 @@ export function createRepoOverviewTool(): HarnessTool<RepoOverviewInput> {
       }
 
       const sections: string[] = ["=== ディレクトリツリー ===", ...buildTree(files)];
+
+      const repoMap = getRepoSymbolIndex(governingRoot).buildRankedRepoMap({
+        subDir: baseDir,
+        ...(args.focus_files ? { focusFiles: args.focus_files } : {}),
+        ...(args.token_budget !== undefined ? { tokenBudget: args.token_budget } : {}),
+        ...(ctx.onGateDecision ? { onGateDecision: ctx.onGateDecision } : {}),
+      });
+      if (repoMap.text) {
+        sections.push(
+          "",
+          `=== Repo Map (TS/JS 参照ランク順 · ~${repoMap.tokens} tok) ===`,
+          repoMap.text,
+        );
+      }
 
       const withExports = files.filter((f) => f.exports.length > 0);
       if (withExports.length > 0) {
