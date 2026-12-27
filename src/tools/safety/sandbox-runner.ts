@@ -71,21 +71,27 @@ export function cleanupUnsandboxedTempDir(tempDir: string): void {
   const resolvedTarget = fs.realpathSync(tempDir);
   const resolvedTmp = fs.realpathSync(os.tmpdir());
   const cwd = fs.realpathSync(process.cwd());
+  const norm = (p: string): string =>
+    process.platform === "win32" ? p.toLowerCase() : p;
+  const normTarget = norm(resolvedTarget);
+  const normCwd = norm(cwd);
   if (
-    cwd === resolvedTarget ||
-    cwd.startsWith(`${resolvedTarget}${path.sep}`)
+    normCwd === normTarget ||
+    normCwd.startsWith(`${normTarget}${path.sep}`)
   ) {
     throw new Error(
       `Refusing to clean up unsandboxed temp dir while cwd (${cwd}) is inside target (${resolvedTarget})`,
     );
   }
-  const expectedPrefix = path.join(resolvedTmp, UNSANDBOXED_TMP_PREFIX);
+  const parentDir = path.dirname(resolvedTarget);
+  const baseName = path.basename(resolvedTarget);
   if (
-    !resolvedTarget.startsWith(expectedPrefix) ||
-    resolvedTarget.length <= expectedPrefix.length
+    norm(parentDir) !== norm(resolvedTmp) ||
+    !baseName.startsWith(UNSANDBOXED_TMP_PREFIX) ||
+    baseName.length <= UNSANDBOXED_TMP_PREFIX.length
   ) {
     throw new Error(
-      `Refusing to clean up path outside disposable prefix (${expectedPrefix}): ${resolvedTarget}`,
+      `Refusing to clean up path outside direct disposable temp prefix (${path.join(resolvedTmp, UNSANDBOXED_TMP_PREFIX)}*): ${resolvedTarget}`,
     );
   }
   fs.rmSync(resolvedTarget, { recursive: true, force: false });
@@ -911,8 +917,8 @@ export function buildShellSandboxInvocation(
       let cleaned = false;
       const cleanup = (): void => {
         if (cleaned) return;
-        cleaned = true;
         cleanupUnsandboxedTempDir(tempDir);
+        cleaned = true;
       };
       const warning = formatUnsandboxedWarning(
         platform,

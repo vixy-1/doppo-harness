@@ -215,6 +215,8 @@ describe("non-Linux explicit unsandboxed opt-in (DOPPO_ALLOW_UNSANDBOXED)", () =
             'printf "HOME=%s\\nTMPDIR=%s\\nGH=%s\\nKEY=%s\\nOPT=%s\\n" "$HOME" "$TMPDIR" "${GITHUB_TOKEN:-UNSET}" "${DOPPO_API_KEY:-UNSET}" "${DOPPO_ALLOW_UNSANDBOXED:-UNSET}"',
         },
         makeToolCtx(dir, {
+          // Even if explicitly listed in bashEnvAllowlist, DOPPO_* hard-deny must win.
+          bashEnvAllowlist: [UNSANDBOXED_OPT_IN_ENV],
           onGateDecision: (rec) => decisions.push(rec),
         }),
       );
@@ -400,18 +402,21 @@ describe("non-Linux explicit unsandboxed opt-in (DOPPO_ALLOW_UNSANDBOXED)", () =
       expect(linuxWithOptIn.message).toContain("無視");
       expect(fs.existsSync(path.join(dir, "startup-warnings.jsonl"))).toBe(false);
 
-      // Non-Linux (win32) WITH opt-in -> warned=true, notice emitted, JSONL persisted (0o600)
+      // Non-Linux (win32) WITH opt-in -> warned=true, full warning emitted, JSONL persisted (0o600)
+      const fullWarnings: string[] = [];
       const winWithOptIn = emitStartupSandboxNotice({
         logsDir: dir,
         platform: "win32",
         hostEnv: { [UNSANDBOXED_OPT_IN_ENV]: "1" },
         reporter,
+        onWarning: (msg) => fullWarnings.push(msg),
       });
       expect(winWithOptIn.warned).toBe(true);
       expect(winWithOptIn.message).toContain("OSレベル隔離");
       expect(winWithOptIn.message).toContain("WSL2");
       expect(winWithOptIn.logPath).toBe(path.join(dir, "startup-warnings.jsonl"));
       expect(notices).toContain(winWithOptIn.message);
+      expect(fullWarnings).toEqual([winWithOptIn.message]);
 
       const content = fs.readFileSync(winWithOptIn.logPath!, "utf8").trim();
       const parsed = JSON.parse(content) as Record<string, unknown>;
@@ -425,6 +430,22 @@ describe("non-Linux explicit unsandboxed opt-in (DOPPO_ALLOW_UNSANDBOXED)", () =
         const mode = fs.statSync(winWithOptIn.logPath!).mode & 0o777;
         expect(mode).toBe(0o600);
       }
+
+      // Symlinked startup-warnings.jsonl must fail closed without touching target.
+      const symlinkDir = path.join(dir, "sym-logs");
+      const victimTarget = path.join(dir, "victim.txt");
+      fs.mkdirSync(symlinkDir, { recursive: true });
+      fs.writeFileSync(victimTarget, "untouched\n", "utf8");
+      fs.symlinkSync(victimTarget, path.join(symlinkDir, "startup-warnings.jsonl"));
+      expect(() =>
+        emitStartupSandboxNotice({
+          logsDir: symlinkDir,
+          platform: "darwin",
+          hostEnv: { [UNSANDBOXED_OPT_IN_ENV]: "1" },
+          onWarning: () => undefined,
+        }),
+      ).toThrow(/symlink/);
+      expect(fs.readFileSync(victimTarget, "utf8")).toBe("untouched\n");
     });
   });
 
@@ -546,15 +567,46 @@ describe("non-Linux explicit unsandboxed opt-in (DOPPO_ALLOW_UNSANDBOXED)", () =
       expect(urlRes.ok).toBe(false);
       expect(urlRes.output).toContain("network_egress");
 
-      // 5. cleanupUnsandboxedTempDir refuses paths outside disposable prefix and symlinks
-      expect(() => cleanupUnsandboxedTempDir(dir)).toThrow(/disposable prefix/);
+      // 5. cleanupUnsandboxedTempDir refuses paths outside disposable prefix, nested subpaths, and symlinks
+      expect(() => cleanupUnsandboxedTempDir(dir)).toThrow(/disposable temp prefix/);
       const realTmp = fs.realpathSync(os.tmpdir());
+      const nestedRoot = fs.mkdtempSync(path.join(realTmp, "doppo-unsbx-nest-"));
+      const nestedChild = path.join(nestedRoot, "sub");
+      fs.mkdirSync(nestedChild);
+      try {
+        expect(() => cleanupUnsandboxedTempDir(nestedChild)).toThrow(/disposable temp prefix/);
+      } finally {
+        fs.rmSync(nestedRoot, { recursive: true, force: false });
+      }
       const symlinkPath = path.join(realTmp, `doppo-unsbx-symlink-test-${Date.now()}`);
       fs.symlinkSync(dir, symlinkPath);
       try {
         expect(() => cleanupUnsandboxedTempDir(symlinkPath)).toThrow(/symlink/);
       } finally {
         fs.unlinkSync(symlinkPath);
+      }
+
+      // 6. cleanup() retries if an earlier attempt failed (e.g. transient EBUSY/cwd lock)
+      const retrySpec = buildShellSandboxInvocation({
+        command: "echo retry",
+        rootDir: dir,
+        filteredEnv: buildSafeChildEnv(hostEnv),
+        hostEnv,
+        platform: "darwin",
+      });
+      expect(retrySpec.ok).toBe(true);
+      if (retrySpec.ok && retrySpec.tempDir && retrySpec.cleanup) {
+        const prevCwd = process.cwd();
+        process.chdir(retrySpec.tempDir);
+        try {
+          expect(() => retrySpec.cleanup?.()).toThrow(/cwd/);
+        } finally {
+          process.chdir(prevCwd);
+        }
+        // Directory still exists after failed first attempt; retry now succeeds.
+        expect(fs.existsSync(retrySpec.tempDir)).toBe(true);
+        retrySpec.cleanup();
+        expect(fs.existsSync(retrySpec.tempDir)).toBe(false);
       }
     });
   });

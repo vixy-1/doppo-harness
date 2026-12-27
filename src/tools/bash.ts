@@ -299,13 +299,29 @@ export function createBashTool(
 
       const attachWarning = (output: string): string =>
         unsandboxedWarning ? `${unsandboxedWarning}\n${output}` : output;
+      const runCleanup = (): void => {
+        try {
+          sandboxSpec.cleanup?.();
+        } catch (cleanupErr) {
+          const cleanupMsg =
+            cleanupErr instanceof Error
+              ? cleanupErr.message
+              : String(cleanupErr);
+          (options.onWarning ?? console.warn)(
+            `[WARNING] bash temp cleanup failed: ${cleanupMsg}`,
+          );
+        }
+      };
 
       // Execution timeout starts AFTER approval succeeds so thinking/reviewing
       // the prompt never eats into the command's own timeout_ms budget.
       return new Promise((resolve) => {
         if (ctx.abortSignal.aborted) {
-          sandboxSpec.cleanup?.();
-          resolve({ ok: false, output: "ERROR: bash: aborted by stop signal" });
+          runCleanup();
+          resolve({
+            ok: false,
+            output: attachWarning("ERROR: bash: aborted by stop signal"),
+          });
           return;
         }
         const timeoutMs = args.timeout_ms ?? BASH_DEFAULT_TIMEOUT_MS;
@@ -335,17 +351,7 @@ export function createBashTool(
             env: sandboxSpec.env,
           });
         } catch (spawnErr) {
-          try {
-            sandboxSpec.cleanup?.();
-          } catch (cleanupErr) {
-            const cleanupMsg =
-              cleanupErr instanceof Error
-                ? cleanupErr.message
-                : String(cleanupErr);
-            (options.onWarning ?? console.warn)(
-              `[WARNING] bash temp cleanup failed: ${cleanupMsg}`,
-            );
-          }
+          runCleanup();
           resolve({
             ok: false,
             output: attachWarning(
@@ -361,17 +367,7 @@ export function createBashTool(
           if (timer) clearTimeout(timer);
           if (forceTimer) clearTimeout(forceTimer);
           ctx.abortSignal.removeEventListener("abort", onAbort);
-          try {
-            sandboxSpec.cleanup?.();
-          } catch (cleanupErr) {
-            const msg =
-              cleanupErr instanceof Error
-                ? cleanupErr.message
-                : String(cleanupErr);
-            (options.onWarning ?? console.warn)(
-              `[WARNING] bash temp cleanup failed: ${msg}`,
-            );
-          }
+          runCleanup();
           resolve({
             ok: result.ok,
             output: attachWarning(result.output),
@@ -440,6 +436,11 @@ export function createBashTool(
         child.on("close", (code) => {
           appendStdout(stdoutDecoder.end());
           appendStderr(stderrDecoder.end());
+          if (finished) {
+            // Retry cleanup once child handles actually close if forceTimer won the race.
+            runCleanup();
+            return;
+          }
           if (settledReason) {
             finish(settledReason);
             return;

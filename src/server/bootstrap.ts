@@ -115,6 +115,7 @@ export function formatServerUrl(hostname: string, port: number): string {
 export function emitStartupSandboxNotice(opts: {
   logsDir: string;
   reporter?: ConsoleReporter;
+  onWarning?: (message: string) => void;
   hostEnv?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 }): { warned: boolean; message?: string; logPath?: string } {
@@ -123,13 +124,40 @@ export function emitStartupSandboxNotice(opts: {
 
   if (isUnsandboxedNonLinuxOptIn(hostEnv, platform)) {
     const message = formatUnsandboxedWarning(platform, "startup");
-    if (opts.reporter?.notice) {
-      opts.reporter.notice(message);
-    } else {
-      console.warn(message);
+    // Always emit the full, untruncated warning to stderr (or test sink);
+    // ConsoleReporter.notice truncates at 120 chars, so never rely on it alone.
+    (opts.onWarning ?? console.warn)(message);
+    opts.reporter?.notice?.(message);
+
+    // Refuse symlinked logsDir or symlinked startup-warnings.jsonl (fail-closed).
+    try {
+      const dirStat = fs.lstatSync(opts.logsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error(
+          `Refusing to write startup warning into non-directory or symlink logsDir: ${opts.logsDir}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw err;
+      }
+      fs.mkdirSync(opts.logsDir, { recursive: true, mode: 0o700 });
     }
+
     const logPath = path.join(opts.logsDir, "startup-warnings.jsonl");
-    fs.mkdirSync(opts.logsDir, { recursive: true, mode: 0o700 });
+    try {
+      const existingStat = fs.lstatSync(logPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new Error(
+          `Refusing to append startup warning to symlink or non-regular file: ${logPath}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
     const entry = {
       type: "startup_warning",
       timestamp: new Date().toISOString(),
@@ -138,8 +166,20 @@ export function emitStartupSandboxNotice(opts: {
       envVar: UNSANDBOXED_OPT_IN_ENV,
       message,
     };
-    const fd = fs.openSync(logPath, "a", 0o600);
+    const openFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_APPEND |
+      fs.constants.O_CREAT |
+      (typeof fs.constants.O_NOFOLLOW === "number"
+        ? fs.constants.O_NOFOLLOW
+        : 0);
+    const fd = fs.openSync(logPath, openFlags, 0o600);
     try {
+      if (!fs.fstatSync(fd).isFile()) {
+        throw new Error(
+          `Refusing to write startup warning to non-regular file descriptor: ${logPath}`,
+        );
+      }
       if (process.platform !== "win32") {
         fs.fchmodSync(fd, 0o600);
       }
@@ -153,7 +193,13 @@ export function emitStartupSandboxNotice(opts: {
 
   if (platform === "linux" && hostEnv[UNSANDBOXED_OPT_IN_ENV] === "1") {
     const message = `[INFO] Linux 環境では OS レベル隔離（bwrap + cgroup v2）が常に優先されるため ${UNSANDBOXED_OPT_IN_ENV}=1 は無視されます。`;
-    opts.reporter?.notice?.(message);
+    if (opts.reporter?.notice) {
+      opts.reporter.notice(message);
+    } else if (opts.onWarning) {
+      opts.onWarning(message);
+    } else {
+      console.info(message);
+    }
     return { warned: false, message };
   }
 
@@ -232,12 +278,16 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
     sourcePath: state.workspace.getSourcePath(),
   });
 
-  // Warn loudly (terminal + logsDir/startup-warnings.jsonl) when running on
-  // non-Linux with explicit `DOPPO_ALLOW_UNSANDBOXED=1` opt-in.
-  emitStartupSandboxNotice({
-    logsDir,
-    ...(reporter !== undefined ? { reporter } : {}),
-  });
+  // Warn loudly (full stderr + reporter + logsDir/startup-warnings.jsonl) when
+  // running on non-Linux with explicit `DOPPO_ALLOW_UNSANDBOXED=1` opt-in.
+  try {
+    emitStartupSandboxNotice({
+      logsDir,
+      ...(reporter !== undefined ? { reporter } : {}),
+    });
+  } catch (err) {
+    return Promise.reject(err);
+  }
 
   return new Promise<StartedServer>((resolve, reject) => {
     let server: ServerType;
