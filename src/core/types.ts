@@ -6,6 +6,12 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: string;
+  /**
+   * Provider-specific metadata that must ride back with this call (e.g.
+   * Gemini's `google.thoughtSignature`). Dropping it makes the next request
+   * fail with a 400 on reasoning models that sign their tool calls.
+   */
+  providerMetadata?: Record<string, unknown>;
 }
 
 /** Base64-encoded image attached to a user or tool message for multimodal models. */
@@ -24,16 +30,23 @@ export type Msg =
       calls: ToolCall[];
       /**
        * Accumulated reasoning/thinking text for this assistant turn. Retained
-       * for tool-call turns so reasoning-emitting OpenAI-compatible models
-       * (e.g. DeepSeek, Beam) can replay it inside the active tool loop;
-       * omitted otherwise.
+       * on every assistant turn so providers that require `reasoning_content`
+       * across the whole history (or signed thinking blocks) can receive it
+       * back on the next request.
        */
       reasoning?: string;
       /**
-       * Model id that emitted `reasoning`, used to avoid replaying one model's
-       * reasoning payload to a different model after a mid-thread switch.
+       * Model id that emitted `reasoning` / `reasoningProviderMetadata`, used
+       * to avoid replaying one model's reasoning payload or signatures to a
+       * different model after a mid-thread switch.
        */
       reasoningModel?: string;
+      /**
+       * Provider-specific metadata for the reasoning block (Anthropic's
+       * `anthropic.signature` / `anthropic.redactedData`, etc.). Required to
+       * replay a thinking block verbatim; text alone cannot be sent back.
+       */
+      reasoningProviderMetadata?: Record<string, unknown>;
     }
   | {
       role: "tool";

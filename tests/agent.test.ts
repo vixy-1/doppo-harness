@@ -284,6 +284,52 @@ describe("run lifecycle", () => {
     );
     expect(logged.some((entry) => entry.type === "auditor_result" && entry.passed === false)).toBe(true);
   });
+
+  it("retains reasoning on assistant turns that make no tool calls", async () => {
+    const { run, session } = setup({
+      llmClient: {
+        async streamTurn(_req, onDelta, onReasoning) {
+          onReasoning?.("I should answer directly.");
+          onReasoning?.("", { anthropic: { signature: "sig-1" } });
+          onDelta?.("Done.");
+          return answer("Done.");
+        },
+      },
+    });
+    expect((await run()).endReason).toBe("completed");
+    const assistant = session.messages.find((m) => m.role === "assistant");
+    expect(assistant).toMatchObject({
+      role: "assistant",
+      content: "Done.",
+      reasoning: "I should answer directly.",
+      reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+    });
+  });
+
+  it("forwards metadata-only reasoning deltas (Anthropic signature / redacted thinking)", async () => {
+    const seen: Array<{ text: string; metadata?: Record<string, unknown> }> = [];
+    const parts: LlmStreamPart[] = [
+      { type: "reasoning-start", providerMetadata: { anthropic: { redactedData: "redacted" } } },
+      { type: "reasoning-delta", text: "thinking" },
+      { type: "reasoning-delta", text: "", providerMetadata: { anthropic: { signature: "sig-1" } } },
+    ];
+    const stream: AsyncIterable<LlmStreamPart> = {
+      async *[Symbol.asyncIterator]() {
+        for (const part of parts) yield part;
+      },
+    };
+    await consumeStreamParts(stream, {
+      onDelta: () => undefined,
+      onReasoning: (text, metadata) => {
+        seen.push({ text, ...(metadata !== undefined ? { metadata } : {}) });
+      },
+    });
+    expect(seen).toEqual([
+      { text: "", metadata: { anthropic: { redactedData: "redacted" } } },
+      { text: "thinking" },
+      { text: "", metadata: { anthropic: { signature: "sig-1" } } },
+    ]);
+  });
 });
 
 describe("apply_patch checkpoint integration", () => {
@@ -2248,7 +2294,7 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
         wireDiffAssistant.content.some((p) => p.type === "reasoning"),
     ).toBe(false);
 
-    // After a subsequent user turn, prior turn's reasoning is omitted even for the same model.
+    // In official tool-loop scope, prior turn's reasoning is omitted after a subsequent user turn even for the same model.
     const nextUserTurnMsgs = [
       ...turn2Raw,
       { role: "assistant" as const, content: "Done.", calls: [] },
@@ -2256,6 +2302,7 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
     ];
     const wireNextTurn = toModelMessages(nextUserTurnMsgs, "openai", {
       preserveToolReasoning: true,
+      reasoningScope: "tool-loop",
       currentModel: beamSettings.model,
     });
     const oldAssistant = wireNextTurn.find(
@@ -2350,7 +2397,7 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
         : null,
     ).toEqual({ r: "beam active thought", m: "reflection/beam-contributor:free" });
 
-    // ThreadStore round-trip preserves tool-call reasoning + reasoningModel and drops stray non-call reasoning.
+    // ThreadStore round-trip preserves reasoning + reasoningModel across both tool-call and non-tool-call assistant turns (PR #2 full-history spec).
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "doppo-reason-store-"));
     try {
       const storePath = path.join(tmpDir, "threads.json");
@@ -2358,7 +2405,7 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
       const thread = store.createThread();
       thread.session.messages = [...compSession.messages];
       store.save();
-      // Also inject a stray reasoning field on a non-tool-call message on disk to verify sanitization.
+      // Also persist a non-tool-call assistant message with reasoning on disk to verify full-history preservation.
       const disk = JSON.parse(fs.readFileSync(storePath, "utf8")) as {
         threads: Array<{ messages: Array<Record<string, unknown>> }>;
       };
@@ -2366,7 +2413,8 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
         role: "assistant",
         content: "final text",
         calls: [],
-        reasoning: "stray reasoning on non-tool turn",
+        reasoning: "final turn reasoning preserved",
+        reasoningModel: "reflection/beam-contributor:free",
       });
       fs.writeFileSync(storePath, JSON.stringify(disk, null, 2), "utf8");
 
@@ -2385,9 +2433,12 @@ describe("general tool-loop reasoning replay (Beam / DeepSeek / safety)", () => 
       ).toEqual({ r: "beam active thought", m: "reflection/beam-contributor:free" });
       expect(
         restoredFinalTurn && restoredFinalTurn.role === "assistant"
-          ? restoredFinalTurn.reasoning
-          : undefined,
-      ).toBeUndefined();
+          ? { r: restoredFinalTurn.reasoning, m: restoredFinalTurn.reasoningModel }
+          : null,
+      ).toEqual({
+        r: "final turn reasoning preserved",
+        m: "reflection/beam-contributor:free",
+      });
       // Keep original session usage non-empty sanity check.
       expect(session.messages.length).toBeGreaterThan(0);
     } finally {

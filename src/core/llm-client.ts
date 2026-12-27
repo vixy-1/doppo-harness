@@ -19,8 +19,14 @@ import { resolveReasoningEffort } from "../config/model-catalog.js";
 import {
   detectModelFamily,
   getModelProfile,
+  isReasoningCapableModel,
   type ModelProfile,
 } from "./model-adapter.js";
+import {
+  filterProviderMetadataForTransport,
+  redactProviderSignaturesFromError,
+  sanitizeProviderMetadata,
+} from "./provider-metadata.js";
 import {
   isEphemeralContextMessage,
   sanitizeTurnUsage,
@@ -368,8 +374,15 @@ export interface LlmTurnResult {
   usage: TurnUsage;
 }
 
-/** Called for each reasoning/thinking token so the UI can render it live. */
-export type ReasoningDeltaHandler = (text: string) => void;
+/**
+ * Called for each reasoning/thinking token so the UI can render it live, and
+ * for metadata-only reasoning parts (e.g. Anthropic's signature delta, which
+ * carries an empty text delta but the signature needed to replay the block).
+ */
+export type ReasoningDeltaHandler = (
+  text: string,
+  providerMetadata?: Record<string, unknown>,
+) => void;
 
 export interface LlmClient {
   streamTurn(
@@ -384,10 +397,23 @@ export interface LlmClient {
  * narrow structural type so the consumer is testable without the SDK runtime.
  */
 export type LlmStreamPart =
-  | { type: "text-delta"; text: string }
-  | { type: "reasoning-delta"; text: string }
+  | {
+      type: "text-delta";
+      text: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
+  | {
+      type: "reasoning-start" | "reasoning-delta" | "reasoning-end";
+      text?: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
   | { type: "error"; error: unknown }
-  | { type: string; text?: string; error?: unknown };
+  | {
+      type: string;
+      text?: string;
+      error?: unknown;
+      providerMetadata?: Record<string, unknown> | undefined;
+    };
 
 /**
  * Drains a stream of AI SDK parts, forwarding text and reasoning deltas to their
@@ -421,8 +447,15 @@ export async function consumeStreamParts(
       if (part.type === "text-delta" && part.text) {
         text += part.text;
         handlers.onDelta(part.text);
-      } else if (part.type === "reasoning-delta" && part.text) {
-        handlers.onReasoning?.(part.text);
+      } else if (
+        (part.type === "reasoning-start" ||
+          part.type === "reasoning-delta" ||
+          part.type === "reasoning-end") &&
+        (part.text || part.providerMetadata)
+      ) {
+        // Metadata can arrive on reasoning-start (redacted thinking), with an
+        // empty reasoning-delta (Anthropic `signature_delta`), or on reasoning-end.
+        handlers.onReasoning?.(part.text ?? "", part.providerMetadata);
       } else if (part.type === "error") {
         throw toStreamError(part.error);
       }
@@ -452,16 +485,21 @@ export async function consumeStreamParts(
 
 /** Normalizes an `error` stream part into a real Error with a useful message. */
 function toStreamError(value: unknown): Error {
-  if (value instanceof Error) return value;
+  if (value instanceof Error) {
+    const scrubbed = redactProviderSignaturesFromError(value.message);
+    return scrubbed === value.message ? value : new Error(scrubbed);
+  }
   if (
     value !== null &&
     typeof value === "object" &&
     "message" in value &&
     typeof (value as { message?: unknown }).message === "string"
   ) {
-    return new Error((value as { message: string }).message);
+    return new Error(
+      redactProviderSignaturesFromError((value as { message: string }).message),
+    );
   }
-  return new Error(String(value));
+  return new Error(redactProviderSignaturesFromError(String(value)));
 }
 
 function safeParseJson(raw: string): unknown {
@@ -493,18 +531,26 @@ export function shouldReplayToolReasoning(
 export function toModelMessages(
   messages: Msg[],
   toolProtocol: "openai" | "text" = "openai",
-  opts: { preserveToolReasoning?: boolean; currentModel?: string } = {},
+  opts: {
+    preserveToolReasoning?: boolean;
+    /**
+     * "all" keeps `reasoning_content` on every assistant turn when the thread
+     * has reasoning (Command Code / Beam / OpenRouter gateways require presence
+     * across the whole history). "tool-loop" keeps it only inside the active
+     * user turn (official DeepSeek guidance: prior turns must omit it).
+     */
+    reasoningScope?: "all" | "tool-loop";
+    currentModel?: string;
+    /** Active native transport; scopes providerOptions to matching provider namespaces. */
+    transport?: NativeTransportKind;
+  } = {},
 ): ModelMessage[] {
   const isTextMode = toolProtocol === "text";
   const preserveToolReasoning = opts.preserveToolReasoning === true;
+  const reasoningScope = opts.reasoningScope ?? "all";
   const currentModel = opts.currentModel?.trim() || undefined;
-  // Only replay `reasoning_content` inside the active tool loop (after the
-  // latest real user turn); prior turns omit it to save input tokens and avoid
-  // carrying stale reasoning across user turns. Skip ephemeral tail-injected
-  // context messages (`<runtime>`, `<scratchpad>`, etc.) so they do not mask
-  // the real active user turn.
   let lastUserIndex = -1;
-  if (preserveToolReasoning) {
+  if (preserveToolReasoning && reasoningScope === "tool-loop") {
     for (let idx = messages.length - 1; idx >= 0; idx--) {
       const candidate = messages[idx]!;
       if (candidate.role === "user" && !isEphemeralContextMessage(candidate)) {
@@ -513,9 +559,36 @@ export function toModelMessages(
       }
     }
   }
+  // Only pad empty `reasoning` on turns lacking reasoning when this thread
+  // actually has at least one matching reasoning-bearing assistant turn so
+  // non-reasoning OpenAI-compatible models never receive synthetic empty parts.
+  const hasAnyMatchingReasoning =
+    preserveToolReasoning &&
+    reasoningScope === "all" &&
+    messages.some(
+      (msg) =>
+        msg.role === "assistant" &&
+        typeof msg.reasoning === "string" &&
+        msg.reasoning.trim().length > 0 &&
+        (currentModel === undefined ||
+          msg.reasoningModel === undefined ||
+          msg.reasoningModel === currentModel),
+    );
+  type AssistantPart =
+    | { type: "text"; text: string }
+    | { type: "reasoning"; text: string; providerOptions?: ProviderOptions }
+    | {
+        type: "tool-call";
+        toolCallId: string;
+        toolName: string;
+        input: unknown;
+        providerOptions?: ProviderOptions;
+      };
   const out: ModelMessage[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
+    const reasoningInScope =
+      preserveToolReasoning && (reasoningScope === "all" || i > lastUserIndex);
     switch (m.role) {
       case "system":
         out.push({ role: "system", content: m.content });
@@ -538,8 +611,59 @@ export function toModelMessages(
         }
         break;
       case "assistant": {
+        const content = m.content ?? "";
+        const reasoningMatchesModel =
+          currentModel === undefined ||
+          m.reasoningModel === undefined ||
+          m.reasoningModel === currentModel;
+        const filteredReasoningMeta = reasoningMatchesModel
+          ? filterProviderMetadataForTransport(
+              m.reasoningProviderMetadata,
+              opts.transport,
+            )
+          : undefined;
+        const hasOwnReasoning =
+          typeof m.reasoning === "string" && m.reasoning.trim().length > 0;
+        const emitPlainReasoning =
+          reasoningInScope &&
+          reasoningMatchesModel &&
+          (hasOwnReasoning ||
+            (reasoningScope === "all" && hasAnyMatchingReasoning));
+
         if (isTextMode || m.calls.length === 0) {
-          const content = m.content ?? "";
+          if (emitPlainReasoning) {
+            // Keep HEAD's empty-content guard for OpenAI-compatible gateways:
+            // never emit an assistant turn with empty text and no tool calls
+            // unless provider-signed metadata (e.g. redacted_thinking) is present.
+            if (!content.trim() && filteredReasoningMeta === undefined) break;
+            const parts: AssistantPart[] = [
+              {
+                type: "reasoning",
+                text: m.reasoning ?? "",
+                ...(filteredReasoningMeta !== undefined
+                  ? { providerOptions: filteredReasoningMeta as ProviderOptions }
+                  : {}),
+              },
+            ];
+            if (content) parts.push({ type: "text", text: content });
+            out.push({ role: "assistant", content: parts });
+            break;
+          }
+          if (filteredReasoningMeta !== undefined) {
+            // Replay the provider-signed thinking block (Anthropic signature /
+            // redacted thinking). Text alone cannot be sent back: the provider
+            // validates the signature on every follow-up.
+            const parts: AssistantPart[] = [
+              {
+                type: "reasoning",
+                text: m.reasoning ?? "",
+                providerOptions: filteredReasoningMeta as ProviderOptions,
+              },
+            ];
+            if (content) parts.push({ type: "text", text: content });
+            out.push({ role: "assistant", content: parts });
+            break;
+          }
           // OpenAI-compatible providers reject an assistant message with empty
           // content and no tool calls. Such a message (including whitespace-only
           // text) carries no information, so drop it (the empty-turn nudge path
@@ -548,44 +672,43 @@ export function toModelMessages(
           out.push({ role: "assistant", content });
           break;
         }
-        const parts: Array<
-          | { type: "text"; text: string }
-          | { type: "reasoning"; text: string }
-          | {
-              type: "tool-call";
-              toolCallId: string;
-              toolName: string;
-              input: unknown;
-            }
-        > = [];
-        // `@ai-sdk/openai-compatible` converts a `reasoning` part into the
-        // wire-level `reasoning_content`, which reasoning models (DeepSeek,
-        // Beam, etc.) require echoed back on tool-call turns inside the active
-        // user turn. Guard against cross-model replay when `reasoningModel` is
-        // recorded and differs from the active `currentModel`.
-        const reasoningMatchesModel =
-          currentModel === undefined ||
-          m.reasoningModel === undefined ||
-          m.reasoningModel === currentModel;
-        if (
-          preserveToolReasoning &&
-          i > lastUserIndex &&
-          m.calls.length > 0 &&
-          m.reasoning &&
-          m.reasoning.trim().length > 0 &&
-          reasoningMatchesModel
-        ) {
-          parts.push({ type: "reasoning", text: m.reasoning });
+        const parts: AssistantPart[] = [];
+        // `@ai-sdk/openai-compatible` converts a `reasoning` part into wire-level
+        // `reasoning_content`. Replay it when in scope and matching the active
+        // model, or replay provider-signed thinking blocks on native transports.
+        if (emitPlainReasoning) {
+          parts.push({
+            type: "reasoning",
+            text: m.reasoning ?? "",
+            ...(filteredReasoningMeta !== undefined
+              ? { providerOptions: filteredReasoningMeta as ProviderOptions }
+              : {}),
+          });
+        } else if (filteredReasoningMeta !== undefined) {
+          parts.push({
+            type: "reasoning",
+            text: m.reasoning ?? "",
+            providerOptions: filteredReasoningMeta as ProviderOptions,
+          });
         }
         if (m.content) {
           parts.push({ type: "text", text: m.content });
         }
         for (const c of m.calls) {
+          const filteredCallMeta = reasoningMatchesModel
+            ? filterProviderMetadataForTransport(
+                c.providerMetadata,
+                opts.transport,
+              )
+            : undefined;
           parts.push({
             type: "tool-call",
             toolCallId: c.id,
             toolName: c.name,
             input: safeParseJson(c.arguments),
+            ...(filteredCallMeta !== undefined
+              ? { providerOptions: filteredCallMeta as ProviderOptions }
+              : {}),
           });
         }
         out.push({ role: "assistant", content: parts });
@@ -642,6 +765,42 @@ export function toModelMessages(
 }
 
 /**
+ * Ensures every assistant message in a wire request carries the provider's
+ * thinking field (`reasoning` for OpenRouter, `reasoning_content` for
+ * Command Code / DeepSeek-family gateways), renaming the other spelling when
+ * AI SDK emitted it. Presence matters across the whole history: providers
+ * reject a follow-up whose earlier assistant turn omits the field.
+ */
+export function applyAssistantReasoningField(
+  args: Record<string, unknown>,
+  field: "reasoning" | "reasoning_content",
+): Record<string, unknown> {
+  const rawMessages = args.messages;
+  if (!Array.isArray(rawMessages)) return args;
+  const other = field === "reasoning" ? "reasoning_content" : "reasoning";
+  args.messages = rawMessages.map((message) => {
+    if (
+      message === null ||
+      typeof message !== "object" ||
+      (message as { role?: unknown }).role !== "assistant"
+    ) {
+      return message;
+    }
+    const copy: Record<string, unknown> = { ...(message as Record<string, unknown>) };
+    if (other in copy) {
+      const value = copy[other];
+      if ((copy[field] === undefined || copy[field] === "") && typeof value === "string") {
+        copy[field] = value;
+      }
+      delete copy[other];
+    }
+    if (!(field in copy)) copy[field] = "";
+    return copy;
+  });
+  return args;
+}
+
+/**
  * Creates a Vercel AI SDK Core v6 LLM client. Uses native provider transports
  * for direct Anthropic, OpenAI, and Google Gemini endpoints and falls back to
  * the OpenAI-compatible transport for every other provider/proxy.
@@ -658,6 +817,34 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
   const effectiveEndpoint = openCode
     ? resolveOpenCodeBaseUrl(settings.endpoint_url, transport)
     : settings.endpoint_url;
+  const providerName = (settings.provider ?? "").trim().toLowerCase();
+  const host = endpointHostname(settings.endpoint_url);
+  const officialDeepSeek =
+    (providerName === "deepseek" ||
+      (providerName === "custom" &&
+        (settings.compat_provider ?? "").trim().toLowerCase() === "deepseek")) &&
+    (host === null || host === "api.deepseek.com");
+  const preserveToolReasoning = shouldReplayToolReasoning(settings);
+  const reasoningScope: "all" | "tool-loop" = officialDeepSeek
+    ? "tool-loop"
+    : "all";
+  // Only force-patch missing `reasoning`/`reasoning_content` fields on
+  // OpenAI-compatible gateways when the configured model actually reasons
+  // (DeepSeek family or reasoning-capable model); non-reasoning models stay
+  // untouched.
+  const needsGatewayReasoningPresence =
+    preserveToolReasoning &&
+    reasoningScope === "all" &&
+    transport === "openai-compatible" &&
+    (detectModelFamily(settings) === "deepseek" ||
+      isReasoningCapableModel(settings));
+  const assistantReasoningField: "reasoning" | "reasoning_content" | null =
+    needsGatewayReasoningPresence
+      ? providerName === "openrouter" ||
+        (host ?? "").includes("openrouter.ai")
+        ? "reasoning"
+        : "reasoning_content"
+      : null;
 
   let model: LanguageModel;
   if (transport === "anthropic") {
@@ -696,6 +883,18 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       // (including cache reads) on streaming responses; local endpoints may reject
       // it, so it is enabled only for non-custom providers.
       ...(settings.provider !== "custom" ? { includeUsage: true } : {}),
+      // Providers such as Beam reject a follow-up with
+      // `Missing required parameter: 'messages[N].reasoning_content'` when ANY
+      // assistant turn omits it. AI SDK drops an empty reasoning part, so patch
+      // every assistant message missing the field to `""` before the request is
+      // sent.
+      ...(assistantReasoningField !== null
+        ? {
+            transformRequestBody: (args: Record<string, unknown>) => {
+              return applyAssistantReasoningField(args, assistantReasoningField);
+            },
+          }
+        : {}),
     });
     model = provider.chatModel(settings.model);
   }
@@ -709,14 +908,15 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       : buildNativeProviderOptions(settings, transport);
   const hasProviderOptions =
     providerOptions !== undefined && Object.keys(providerOptions).length > 0;
-  const preserveToolReasoning = shouldReplayToolReasoning(settings);
 
   return {
     async streamTurn(req, onDelta, onReasoning) {
       const hasTools = Object.keys(req.tools).length > 0;
       const baseMessages = toModelMessages(req.messages, settings.tool_protocol, {
         preserveToolReasoning,
+        reasoningScope,
         currentModel: settings.model,
+        transport,
       });
       const messages =
         transport === "anthropic"
@@ -805,14 +1005,18 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
 
       const { rawToolCalls, rawUsage } = settled;
       const fallbackPrefix = crypto.randomBytes(4).toString("hex");
-      const toolCalls: ToolCall[] = (rawToolCalls ?? []).map((tc, i) => ({
-        id: tc.toolCallId || `call_${fallbackPrefix}_${i}`,
-        name: tc.toolName,
-        arguments:
-          typeof tc.input === "string"
-            ? tc.input
-            : JSON.stringify(tc.input ?? {}),
-      }));
+      const toolCalls: ToolCall[] = (rawToolCalls ?? []).map((tc, i) => {
+        const safeMeta = sanitizeProviderMetadata(tc.providerMetadata);
+        return {
+          id: tc.toolCallId || `call_${fallbackPrefix}_${i}`,
+          name: tc.toolName,
+          arguments:
+            typeof tc.input === "string"
+              ? tc.input
+              : JSON.stringify(tc.input ?? {}),
+          ...(safeMeta !== undefined ? { providerMetadata: safeMeta } : {}),
+        };
+      });
 
       const cachedInputTokens =
         rawUsage?.inputTokenDetails?.cacheReadTokens ??

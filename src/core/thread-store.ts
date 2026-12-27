@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Session } from "./session.js";
 import { normalizeGoalState, type GoalState } from "./goal-store.js";
+import { sanitizeProviderMetadata } from "./provider-metadata.js";
 import type {
   ActiveSkill,
   CircuitState,
@@ -218,14 +219,25 @@ function sanitizeMessages(raw: unknown): Msg[] {
       out.push(images ? { role, content: value.content, images } : { role, content: value.content });
     } else if (role === "assistant") {
       const calls: ToolCall[] = Array.isArray(value.calls)
-        ? value.calls.flatMap((call) =>
-            isRecord(call) &&
-            typeof call.id === "string" &&
-            typeof call.name === "string" &&
-            typeof call.arguments === "string"
-              ? [{ id: call.id, name: call.name, arguments: call.arguments }]
-              : [],
-          )
+        ? value.calls.flatMap((call) => {
+            if (
+              !isRecord(call) ||
+              typeof call.id !== "string" ||
+              typeof call.name !== "string" ||
+              typeof call.arguments !== "string"
+            ) {
+              return [];
+            }
+            const providerMetadata = sanitizeProviderMetadata(call.providerMetadata);
+            return [
+              {
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+                ...(providerMetadata !== undefined ? { providerMetadata } : {}),
+              },
+            ];
+          })
         : [];
       const assistantMsg: Extract<Msg, { role: "assistant" }> = {
         role: "assistant",
@@ -233,17 +245,24 @@ function sanitizeMessages(raw: unknown): Msg[] {
         calls,
       };
       if (
-        calls.length > 0 &&
         typeof value.reasoning === "string" &&
         value.reasoning.trim().length > 0
       ) {
         assistantMsg.reasoning = value.reasoning;
-        if (
-          typeof value.reasoningModel === "string" &&
-          value.reasoningModel.trim().length > 0
-        ) {
-          assistantMsg.reasoningModel = value.reasoningModel.trim();
-        }
+      }
+      const reasoningProviderMetadata = sanitizeProviderMetadata(
+        value.reasoningProviderMetadata,
+      );
+      if (reasoningProviderMetadata !== undefined) {
+        assistantMsg.reasoningProviderMetadata = reasoningProviderMetadata;
+      }
+      if (
+        (assistantMsg.reasoning !== undefined ||
+          assistantMsg.reasoningProviderMetadata !== undefined) &&
+        typeof value.reasoningModel === "string" &&
+        value.reasoningModel.trim().length > 0
+      ) {
+        assistantMsg.reasoningModel = value.reasoningModel.trim();
       }
       out.push(assistantMsg);
     } else if (role === "tool") {

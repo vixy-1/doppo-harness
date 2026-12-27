@@ -174,7 +174,11 @@ describe("workspace and session data", () => {
     const origin = store.recordUserMessage("Read notes");
     origin.session.push({
       role: "assistant", content: null, reasoning: "inspect notes",
-      calls: [{ id: "read-1", name: "read_file", arguments: "{}" }],
+      reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+      calls: [{
+        id: "read-1", name: "read_file", arguments: "{}",
+        providerMetadata: { google: { thoughtSignature: "thought-1" } },
+      }],
     });
     origin.session.push({ role: "tool", output: "contents", name: "read_file", id: "read-1" });
     store.touchThread(origin.id);
@@ -183,7 +187,15 @@ describe("workspace and session data", () => {
     const fork = loaded.forkThread(origin.id)!;
     fork.session.messages.pop();
     expect(original.session.messages.slice(-2)).toEqual([
-      expect.objectContaining({ role: "assistant", reasoning: "inspect notes" }),
+      expect.objectContaining({
+        role: "assistant",
+        reasoning: "inspect notes",
+        reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+        calls: [expect.objectContaining({
+          id: "read-1",
+          providerMetadata: { google: { thoughtSignature: "thought-1" } },
+        })],
+      }),
       expect.objectContaining({ role: "tool", id: "read-1" }),
     ]);
   });

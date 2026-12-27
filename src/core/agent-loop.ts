@@ -27,6 +27,11 @@ import {
   type ContextManager,
 } from "./context-manager.js";
 import type { LlmClient } from "./llm-client.js";
+import {
+  hasAnthropicThinkingSignature,
+  mergeProviderMetadata,
+  stripToolCallsForLog,
+} from "./provider-metadata.js";
 import type { Session } from "./session.js";
 import {
   buildTextProtocolDirective,
@@ -293,8 +298,10 @@ export interface AgentLoopResult {
 
 const MAX_CIRCUIT_ERRORS = 3;
 
-/** Upper bound on persisted per-turn reasoning text (memory guard). */
+/** Upper bound on persisted per-turn unsigned reasoning text (memory guard). */
 const MAX_STORED_REASONING_CHARS = 16_000;
+/** Higher cap for cryptographically signed thinking blocks before dropping pair. */
+const MAX_SIGNED_REASONING_CHARS = 128_000;
 
 /**
  * Read-only tools whose executions are independent, so a model turn that emits
@@ -1212,6 +1219,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       let suppressedPrefixBuffer = "";
       let sawOutputStream = false;
       let turnReasoning = "";
+      let turnReasoningTruncated = false;
+      let turnReasoningMetadata: Record<string, unknown> | undefined;
       const dedupeTarget = lastEmptyRetryText;
       const emitVisibleDelta = (chunk: string): void => {
         if (!chunk) return;
@@ -1252,14 +1261,26 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           }
           emitVisibleDelta(delta);
         },
-        (reasoningDelta) => {
-          // Accumulate this turn's reasoning (capped) for DeepSeek-style
-          // providers that must see it replayed inside the tool loop.
-          if (turnReasoning.length < MAX_STORED_REASONING_CHARS) {
-            turnReasoning = (turnReasoning + reasoningDelta).slice(
-              0,
-              MAX_STORED_REASONING_CHARS,
-            );
+        (reasoningDelta, providerMetadata) => {
+          turnReasoningMetadata = mergeProviderMetadata(
+            turnReasoningMetadata,
+            providerMetadata,
+          );
+          if (reasoningDelta.length === 0) return;
+          // Accumulate this turn's reasoning up to MAX_SIGNED_REASONING_CHARS;
+          // unsigned turns are capped to MAX_STORED_REASONING_CHARS on finalize
+          // while signed turns drop the pair if ever truncated so a partial
+          // thinking text is never replayed with an invalid signature.
+          if (turnReasoning.length + reasoningDelta.length <= MAX_SIGNED_REASONING_CHARS) {
+            turnReasoning += reasoningDelta;
+          } else {
+            turnReasoningTruncated = true;
+            if (turnReasoning.length < MAX_SIGNED_REASONING_CHARS) {
+              turnReasoning = (turnReasoning + reasoningDelta).slice(
+                0,
+                MAX_SIGNED_REASONING_CHARS,
+              );
+            }
           }
           // Reasoning is part of the "thinking" phase. Once visible text has
           // ended that phase, emitting another "thinking" status would leave the
@@ -1354,8 +1375,34 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         content: fullText || null,
         calls: protocol === "text" ? [] : calls,
       };
-      if (assistantMessage.calls.length > 0 && turnReasoning.trim().length > 0) {
-        assistantMessage.reasoning = turnReasoning;
+      // Keep thinking on every assistant turn (tool-call and non-tool-call)
+      // while enforcing signature integrity: never pair truncated thinking text
+      // with a cryptographic signature (drop both if over signed ceiling).
+      const hasSignedThinking = hasAnthropicThinkingSignature(turnReasoningMetadata);
+      if (hasSignedThinking) {
+        if (!turnReasoningTruncated) {
+          if (turnReasoning.trim().length > 0) {
+            assistantMessage.reasoning = turnReasoning;
+          }
+          if (turnReasoningMetadata !== undefined) {
+            assistantMessage.reasoningProviderMetadata = turnReasoningMetadata;
+          }
+        }
+      } else {
+        if (turnReasoning.trim().length > 0) {
+          assistantMessage.reasoning = turnReasoning.slice(
+            0,
+            MAX_STORED_REASONING_CHARS,
+          );
+        }
+        if (turnReasoningMetadata !== undefined) {
+          assistantMessage.reasoningProviderMetadata = turnReasoningMetadata;
+        }
+      }
+      if (
+        assistantMessage.reasoning !== undefined ||
+        assistantMessage.reasoningProviderMetadata !== undefined
+      ) {
         const activeModel = settings.model.trim();
         if (activeModel.length > 0) {
           assistantMessage.reasoningModel = activeModel;
@@ -1368,7 +1415,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         timestamp: new Date().toISOString(),
         turn,
         assistantText: fullText || null,
-        toolCalls: calls,
+        toolCalls: stripToolCallsForLog(calls),
         usage: turnResult.usage,
         durationMs: Date.now() - turnStart,
       });
