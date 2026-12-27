@@ -128,9 +128,18 @@ export const BehavioralRubricToolSchema = z
 
 export type BehavioralRubricToolInput = z.infer<typeof BehavioralRubricToolSchema>;
 
+const INVISIBLE_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const PLACEHOLDER_ONLY_RE =
+  /^(?:n\/?a|none|null|nil|tbd|todo|fixme|pending|unknown|empty|test|same|なし|特になし|未定|不明|未記入|割愛|省略|[-_=.*~?・ー－]+)\.?$/i;
+
 function cleanSingleLine(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  const normalized = raw.replace(/\r\n?/g, " ").replace(/\n/g, " ").replace(/\s+/g, " ").trim();
+  const normalized = raw
+    .replace(INVISIBLE_CHARS_RE, "")
+    .replace(/\r\n?/g, " ")
+    .replace(/\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const chars = [...normalized];
   return chars.length > maxChars ? chars.slice(0, maxChars).join("").trim() : normalized;
 }
@@ -152,8 +161,17 @@ function normalizeCandidate(
   return null;
 }
 
+function stripTargetSuffix(text: string): string {
+  return text.replace(/\s*\(target:\s*[^)]+\)\s*$/i, "").trim();
+}
+
 function normalizeComparisonText(text: string): string {
-  return text.toLowerCase().replace(/\s+/g, " ").trim();
+  return stripTargetSuffix(text)
+    .replace(INVISIBLE_CHARS_RE, "")
+    .toLowerCase()
+    .replace(/[.,!?;:'"`()[\]{}。、！？「」『』（）]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function sanitizeRubricId(raw: unknown, seed: string): string {
@@ -171,7 +189,12 @@ function sanitizeRubricId(raw: unknown, seed: string): string {
 }
 
 function isSubstantive(text: string): boolean {
-  return [...text.trim()].length >= MIN_CONTENT_CHARS;
+  const cleaned = text.replace(INVISIBLE_CHARS_RE, "").trim();
+  if ([...cleaned].length < MIN_CONTENT_CHARS) return false;
+  if (PLACEHOLDER_ONLY_RE.test(cleaned)) return false;
+  // Require at least 2 letter/number/CJK characters (reject pure punctuation runs like "----" or "....")
+  const alnumCount = (cleaned.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  return alnumCount >= 2;
 }
 
 /**
@@ -308,7 +331,12 @@ export function validateBehavioralRubric(
     cleanSingleLine(obj.title, MAX_TITLE_CHARS) ||
     [...goal].slice(0, 64).join("");
 
+  const rawId = typeof obj.id === "string" ? obj.id : "";
+  const id = sanitizeRubricId(obj.id, `${title}|${goal}|${appliesWhen}`);
+
   const secretCheckValues = [
+    rawId,
+    id,
     title,
     goal,
     appliesWhen,
@@ -332,7 +360,6 @@ export function validateBehavioralRubric(
   }
 
   const recordedAt = new Date().toISOString().slice(0, 10);
-  const id = sanitizeRubricId(obj.id, `${title}|${goal}|${appliesWhen}`);
 
   return {
     ok: true,
@@ -420,11 +447,23 @@ function parseSectionFields(
   const recordedAt = idMatch?.[3];
 
   const fields = new Map<string, string>();
+  const duplicateKeys: string[] = [];
+  let fence: { char: string; length: number } | null = null;
   for (const rawLine of bodyLines) {
+    const nextFence = updateFence(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
     const m = /^\s*[-*]\s*(?:\*\*)?([a-zA-Z_-]+)(?:\*\*)?\s*:\s*(.*)$/.exec(rawLine);
     if (!m?.[1]) continue;
     const key = m[1].toLowerCase().replace(/_/g, "-");
     const val = (m[2] ?? "").trim();
+    if (fields.has(key)) {
+      duplicateKeys.push(key);
+      continue;
+    }
     if (val) fields.set(key, val);
   }
 
@@ -439,13 +478,17 @@ function parseSectionFields(
   let rationale: string | undefined;
   const decisionRaw = fields.get("decision");
   if (decisionRaw) {
-    const selMatch = /\bselected\s*=\s*(structural|guidance|both)\b/i.exec(decisionRaw);
-    if (selMatch?.[1]) {
-      selected = selMatch[1].toLowerCase() as RubricAdoptionChoice;
-    }
-    const ratMatch = /\brationale\s*=\s*(.+)$/i.exec(decisionRaw);
-    if (ratMatch?.[1]?.trim()) {
-      rationale = ratMatch[1].trim();
+    for (const part of decisionRaw.split("|")) {
+      const seg = part.trim();
+      const selMatch = /^selected\s*=\s*(structural|guidance|both)\b/i.exec(seg);
+      if (selMatch?.[1]) {
+        selected = selMatch[1].toLowerCase() as RubricAdoptionChoice;
+        continue;
+      }
+      const ratMatch = /^rationale\s*=\s*(.+)$/i.exec(seg);
+      if (ratMatch?.[1]?.trim()) {
+        rationale = ratMatch[1].trim();
+      }
     }
   }
   if (!selected) {
@@ -461,6 +504,10 @@ function parseSectionFields(
   const missingFields: RubricRequiredField[] = [];
   const missingProposalFields: RubricProposalField[] = [];
   const errors: string[] = [];
+
+  for (const dupKey of duplicateKeys) {
+    errors.push(`duplicate field in section: ${dupKey}`);
+  }
 
   if (!goal || !isSubstantive(goal)) {
     missingFields.push("goal");
@@ -478,11 +525,11 @@ function parseSectionFields(
     missingFields.push("evidence");
     errors.push("missing evidence");
   }
-  if (!structural || !isSubstantive(structural)) {
+  if (!structural || !isSubstantive(stripTargetSuffix(structural))) {
     missingProposalFields.push("structural");
     errors.push("missing fix-structural");
   }
-  if (!guidance || !isSubstantive(guidance)) {
+  if (!guidance || !isSubstantive(stripTargetSuffix(guidance))) {
     missingProposalFields.push("guidance");
     errors.push("missing fix-guidance");
   }
@@ -622,10 +669,7 @@ export function validateRawRubricMarkdown(
  * Builds a structured `LogEntry` payload (`type: "behavioral_rubric"`) for
  * `JsonlLogger` persistence.
  */
-export function buildBehavioralRubricLogEntry(
-  rubric: BehavioralRubricRecord,
-  meta: { scope: MemoryScope; topic: string; turn?: number },
-): {
+export interface BehavioralRubricLogPayload {
   type: "behavioral_rubric";
   timestamp: string;
   turn?: number;
@@ -642,7 +686,12 @@ export function buildBehavioralRubricLogEntry(
   selected: RubricAdoptionChoice;
   rationale: string;
   complete: true;
-} {
+}
+
+export function buildBehavioralRubricLogEntry(
+  rubric: BehavioralRubricRecord,
+  meta: { scope: MemoryScope; topic: string; turn?: number },
+): BehavioralRubricLogPayload {
   return {
     type: "behavioral_rubric",
     timestamp: new Date().toISOString(),

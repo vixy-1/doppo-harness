@@ -12,6 +12,7 @@ import {
   recordGateDecision,
   type OnGateDecisionFn,
 } from "./safety/pre-tool-gate.js";
+import type { BehavioralRubricLogPayload } from "../core/behavioral-rubric.js";
 
 export interface BashApprovalRequest {
   command: string;
@@ -52,6 +53,8 @@ export interface ToolContext {
   backgroundProcesses?: BackgroundProcessManager;
   /** Optional observer for structured 3-value pre-tool gate decisions. */
   onGateDecision?: OnGateDecisionFn;
+  /** Optional observer for structured Behavioral Rubric writes (JSONL logging). */
+  onBehavioralRubric?: (entry: BehavioralRubricLogPayload) => void;
 }
 
 export interface ToolExecutionResult {

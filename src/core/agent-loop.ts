@@ -58,6 +58,7 @@ import { autoContinueMessage, pendingWork } from "./goal-store.js";
 import type { ProjectMemoryStore } from "./memory-store.js";
 import { distillMemoriesWithLlm } from "./memory-distiller.js";
 import { buildSystemPrompt } from "./system-prompt.js";
+import type { BehavioralRubricLogPayload } from "./behavioral-rubric.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import { calculateUsageCost } from "./cost-tracker.js";
 import type { RunAuditorFn } from "./auditor.js";
@@ -593,6 +594,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             `gate_decision ログ書き込み失敗: ${err instanceof Error ? err.message : String(err)}`,
           );
         });
+    },
+    onBehavioralRubric: (entry: BehavioralRubricLogPayload) => {
+      void logger.write({ ...entry, turn: gateTurn }).catch((err: unknown) => {
+        reporter?.error?.(
+          `behavioral_rubric ログ書き込み失敗: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
     },
   };
 

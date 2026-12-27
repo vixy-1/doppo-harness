@@ -11,6 +11,7 @@ import {
 import {
   BEHAVIORAL_RUBRIC_TOPIC,
   BehavioralRubricToolSchema,
+  buildBehavioralRubricLogEntry,
   formatBehavioralRubricBody,
   formatBehavioralRubricHeading,
   parseBehavioralRubricsMarkdown,
@@ -213,6 +214,12 @@ export function createWriteMemoryTool(): HarnessTool<WriteMemoryInput> {
       }
 
       if (args.rubric !== undefined) {
+        if (rawTopic && normalizeTopicName(rawTopic) !== BEHAVIORAL_RUBRIC_TOPIC) {
+          return {
+            ok: false,
+            output: `ERROR: structured rubric entries must be stored in topic "${BEHAVIORAL_RUBRIC_TOPIC}" (got "${rawTopic}")`,
+          };
+        }
         const validated = validateBehavioralRubric(args.rubric);
         if (!validated.ok) {
           const missingAll = [
@@ -226,34 +233,54 @@ export function createWriteMemoryTool(): HarnessTool<WriteMemoryInput> {
         }
         const existing = store.readScopedStrict(ctx.rootDir, {
           scope,
-          topic,
+          topic: BEHAVIORAL_RUBRIC_TOPIC,
         });
         if (!existing.ok) return { ok: false, output: existing.error };
 
         const rubricSection =
           section || formatBehavioralRubricHeading(validated.rubric);
         const rubricBody = formatBehavioralRubricBody(validated.rubric);
+        const existingSec = store.readSection(existing.content, rubricSection);
+        if (existingSec && args.mode !== "replace") {
+          const existingBody = existingSec.body.split("\n").slice(1).join("\n").trim();
+          if (existingBody === rubricBody.trim()) {
+            return {
+              ok: true,
+              output: `behavioral rubric unchanged (duplicate entry skipped in ${targetLabel} @${rubricSection})`,
+            };
+          }
+          return {
+            ok: false,
+            output: `ERROR: rubric section "${rubricSection}" already exists; use a distinct id/title or mode:"replace" to update it cleanly without merging fields.`,
+          };
+        }
+
         const applied = store.applyWrite(existing.content, {
-          mode: "append",
+          mode: args.mode === "replace" && existingSec ? "replace" : "append",
           section: rubricSection,
           content: rubricBody,
-          dedupe: true,
+          dedupe: false,
         });
         if (!applied.ok) return { ok: false, output: applied.error };
 
-        if (applied.skippedDuplicate) {
-          return {
-            ok: true,
-            output: `behavioral rubric unchanged (duplicate entry skipped in ${targetLabel} @${rubricSection})`,
-          };
+        // Post-apply completeness check ensures persisted markdown stays 100% valid.
+        const postCheck = validateRawRubricMarkdown(applied.content);
+        if (!postCheck.ok) {
+          return { ok: false, output: postCheck.error };
         }
 
         const written = store.writeScoped(ctx.rootDir, applied.content, {
           scope,
-          topic,
+          topic: BEHAVIORAL_RUBRIC_TOPIC,
         });
         if (!written.ok) return { ok: false, output: written.error };
 
+        ctx.onBehavioralRubric?.(
+          buildBehavioralRubricLogEntry(validated.rubric, {
+            scope,
+            topic: BEHAVIORAL_RUBRIC_TOPIC,
+          }),
+        );
         refreshSessionMemory(ctx, store);
         return {
           ok: true,
@@ -311,9 +338,16 @@ export function createWriteMemoryTool(): HarnessTool<WriteMemoryInput> {
         ...(section ? { section } : {}),
         content,
         ...(!isRubricTopic && args.tag !== undefined ? { tag: args.tag } : {}),
-        dedupe: args.mode !== "replace",
+        dedupe: !isRubricTopic && args.mode !== "replace",
       });
       if (!applied.ok) return { ok: false, output: applied.error };
+
+      if (isRubricTopic) {
+        const postCheck = validateRawRubricMarkdown(applied.content);
+        if (!postCheck.ok) {
+          return { ok: false, output: postCheck.error };
+        }
+      }
 
       if (applied.skippedDuplicate) {
         return {

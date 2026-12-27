@@ -366,4 +366,123 @@ describe("mock LLM agent-loop integration with write_memory / read_memory / sear
       expect(topics).toContain("commands");
     });
   });
+
+  it("preserves all fields across multiple rubrics (no cross-section dedupe stripping), emits behavioral_rubric JSONL log, and blocks placeholder/fenced/id-secret bypasses", async () => {
+    await withDisposableDir("doppo-rubric-hardening-", async (dir) => {
+      const workspaceDir = path.join(dir, "workspace");
+      const memoryDir = path.join(dir, "memory");
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      const memoryStore = new ProjectMemoryStore(memoryDir);
+      const loggedEntries: unknown[] = [];
+
+      const registry = new ToolRegistry();
+      registry.register(createReadMemoryTool());
+      registry.register(createWriteMemoryTool());
+
+      const r1 = validRubricPayload();
+      const r2 = {
+        ...validRubricPayload(),
+        id: "loop-read-interleaved",
+        title: "Read混在編集ループを3回で停止する",
+        goal: "read_file 成功を挟んでも同一ファイルへの連続編集失敗を3回で検知停止する",
+        evidence: "read_file(ok) と edit_file(fail) の交互呼び出しが max_steps まで空転した実測",
+        // Deliberately shares identical `boundary` with r1 to test no cross-section dedupe stripping!
+      };
+
+      const streamTurn = vi
+        .fn()
+        .mockResolvedValueOnce(mkAnswer("", [mkCall("a1", "write_memory", { rubric: r1 })]))
+        .mockResolvedValueOnce(mkAnswer("", [mkCall("a2", "write_memory", { rubric: r2 })]))
+        .mockResolvedValueOnce(mkAnswer("", [mkCall("a3", "read_memory", { topic: BEHAVIORAL_RUBRIC_TOPIC })]))
+        .mockResolvedValueOnce(mkAnswer("2件の行動ルーブリックが完全状態で記録されたことを確認しました。"));
+
+      const session = new Session();
+      session.push({ role: "user", content: "2件のルーブリックを記録して監査してください。" });
+
+      const res = await runAgentLoop({
+        session,
+        settings: { ...DEFAULT_SETTINGS, max_steps: 8, auto_compaction: false },
+        rootDir: workspaceDir,
+        llmClient: { streamTurn },
+        registry,
+        contextManager: new ContextManager(),
+        memoryStore,
+        logger: {
+          filePath: "",
+          write: async (e) => {
+            loggedEntries.push(e);
+          },
+        },
+        emit: () => undefined,
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(res.endReason).toBe("completed");
+      const a3 = session.messages.find((m) => m.role === "tool" && m.id === "a3");
+      expect(a3 && a3.role === "tool" ? a3.output : "").toContain("[rubric audit: 2 complete, 0 incomplete]");
+
+      // Structured behavioral_rubric JSONL entries emitted in production loop
+      const rubricLogs = loggedEntries.filter(
+        (e) => typeof e === "object" && e !== null && (e as { type?: unknown }).type === "behavioral_rubric",
+      );
+      expect(rubricLogs).toHaveLength(2);
+
+      // Placeholder & punctuation-only & zero-width bypasses rejected
+      expect(validateBehavioralRubric({ ...r1, boundary: "----" }).ok).toBe(false);
+      expect(validateBehavioralRubric({ ...r1, boundary: "\u200B\u200B\u200B\u200B" }).ok).toBe(false);
+      expect(validateBehavioralRubric({ ...r1, boundary: "N/A." }).ok).toBe(false);
+
+      // Punctuation-only difference or (target: ...) difference caught as duplicate_candidates
+      const punctDup = validateBehavioralRubric({
+        ...r1,
+        fix_proposal: {
+          ...r1.fix_proposal,
+          structural: "検証を強化する",
+          guidance: "検証を強化する。",
+        },
+      });
+      expect(punctDup.ok).toBe(false);
+      if (!punctDup.ok) expect(punctDup.code).toBe("duplicate_candidates");
+
+      const targetSuffixDup = validateRawRubricMarkdown(
+        [
+          "## [tdup] target suffix duplicate (2026-12-27)",
+          `- **goal**: ${r1.goal}`,
+          `- **applies-when**: ${r1.applies_when}`,
+          `- **boundary**: ${r1.boundary}`,
+          `- **evidence**: ${r1.evidence}`,
+          "- **fix-structural**: 同じ修正案を書く (target: src/a.ts)",
+          "- **fix-guidance**: 同じ修正案を書く (target: prompt.md)",
+          "- **decision**: selected=structural | rationale=重複テスト用の根拠説明",
+        ].join("\n"),
+      );
+      expect(targetSuffixDup.ok).toBe(false);
+
+      // Secret in `id` rejected
+      const idSecret = validateBehavioralRubric({
+        ...r1,
+        id: "sk-abcdefghijklmnopqrstuvwxyz123456",
+      });
+      expect(idSecret.ok).toBe(false);
+      if (!idSecret.ok) expect(idSecret.code).toBe("secret_detected");
+
+      // Fields inside fenced code block ignored by parser -> incomplete
+      const fenced = parseBehavioralRubricsMarkdown(
+        [
+          "## [fenced] fenced field test (2026-12-27)",
+          "```md",
+          `- **goal**: ${r1.goal}`,
+          "```",
+          `- **applies-when**: ${r1.applies_when}`,
+          `- **boundary**: ${r1.boundary}`,
+          `- **evidence**: ${r1.evidence}`,
+          `- **fix-structural**: ${r1.fix_proposal.structural.proposal}`,
+          `- **fix-guidance**: ${r1.fix_proposal.guidance.proposal}`,
+          `- **decision**: rationale=${r1.fix_proposal.rationale} | selected=structural`,
+        ].join("\n"),
+      );
+      expect(fenced[0]?.status).toBe("incomplete");
+      expect(fenced[0]?.missingFields).toContain("goal");
+    });
+  });
 });
