@@ -464,7 +464,7 @@ export class ThreadStore {
     try {
       const dir = path.dirname(this.storePath);
       if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
       const payload: PersistedStore = {
         activeThreadId: this.activeId,
@@ -486,14 +486,24 @@ export class ThreadStore {
           circuitState: t.session.circuitState,
         })),
       };
-      // Write to a uniquely named sibling temp file and rename atomically so an
-      // interrupted or concurrent save cannot collide or truncate history.
+      // Write to a uniquely named sibling temp file with owner-only 0o600
+      // permissions (threads.json persists opaque provider signatures /
+      // redacted thinking blocks), fsync, and rename atomically.
       const tmpPath = path.join(
         dir,
         `.${path.basename(this.storePath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
       );
       try {
-        fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
+        const fd = fs.openSync(tmpPath, "wx", 0o600);
+        try {
+          fs.writeSync(fd, JSON.stringify(payload), null, "utf8");
+          if (process.platform !== "win32") {
+            fs.fchmodSync(fd, 0o600);
+          }
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
         fs.renameSync(tmpPath, this.storePath);
       } catch (e) {
         try {

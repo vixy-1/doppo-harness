@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import {
+  redactProviderSignaturesFromError,
+  stripToolCallsForLog,
+} from "../core/provider-metadata.js";
 import type { ToolCall, TurnUsage } from "../core/types.js";
 
 export type LogEntry = { subagentId?: string } & (
@@ -252,11 +256,30 @@ export class JsonlLogger implements LogWriter {
   }
 
   write(entry: LogEntry): Promise<void> {
-    // Never persist endpoint credentials or query-string secrets (API keys).
-    const safeEntry: LogEntry =
-      entry.type === "session_start"
-        ? { ...entry, endpointUrl: sanitizeEndpointUrl(entry.endpointUrl) }
-        : entry;
+    // Never persist endpoint credentials, query-string secrets, or opaque
+    // provider thinking/tool-call signatures in JSONL logs.
+    let safeEntry: LogEntry = entry;
+    if (entry.type === "session_start") {
+      safeEntry = {
+        ...entry,
+        endpointUrl: sanitizeEndpointUrl(entry.endpointUrl),
+      };
+    } else if (entry.type === "turn") {
+      safeEntry = {
+        ...entry,
+        toolCalls: stripToolCallsForLog(entry.toolCalls),
+      };
+    } else if (entry.type === "session_end" && entry.error !== undefined) {
+      safeEntry = {
+        ...entry,
+        error: redactProviderSignaturesFromError(entry.error),
+      };
+    } else if (entry.type === "gate_decision" && entry.error !== undefined) {
+      safeEntry = {
+        ...entry,
+        error: redactProviderSignaturesFromError(entry.error),
+      };
+    }
     const next = this.writeChain.then(async () => {
       // Serialize inside the async chain so a serialization failure rejects
       // the returned Promise instead of throwing synchronously.

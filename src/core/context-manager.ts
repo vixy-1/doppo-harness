@@ -12,6 +12,7 @@ import {
   type Msg,
   type SessionState,
 } from "./types.js";
+import { estimateProviderMetadataChars } from "./provider-metadata.js";
 
 export const DEFAULT_MAX_OUTPUT_CHARS = 16_000;
 
@@ -93,8 +94,18 @@ function estimateMessageTokens(m: Msg): number {
     case "assistant":
       if (m.content) total += estimateStringTokens(m.content);
       if (m.reasoning) total += estimateStringTokens(m.reasoning);
+      if (m.reasoningProviderMetadata) {
+        total += Math.ceil(
+          estimateProviderMetadataChars(m.reasoningProviderMetadata) / 4,
+        );
+      }
       for (const c of m.calls) {
         total += estimateStringTokens(c.name) + estimateStringTokens(c.arguments);
+        if (c.providerMetadata) {
+          total += Math.ceil(
+            estimateProviderMetadataChars(c.providerMetadata) / 4,
+          );
+        }
       }
       break;
     case "tool":
