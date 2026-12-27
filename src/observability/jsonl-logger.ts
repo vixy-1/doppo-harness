@@ -269,6 +269,16 @@ export class JsonlLogger implements LogWriter {
         ...entry,
         toolCalls: stripToolCallsForLog(entry.toolCalls),
       };
+    } else if (entry.type === "tool" && entry.error !== undefined) {
+      safeEntry = {
+        ...entry,
+        error: redactProviderSignaturesFromError(entry.error),
+      };
+    } else if (entry.type === "auditor_result") {
+      safeEntry = {
+        ...entry,
+        summary: redactProviderSignaturesFromError(entry.summary),
+      };
     } else if (entry.type === "session_end" && entry.error !== undefined) {
       safeEntry = {
         ...entry,

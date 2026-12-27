@@ -307,12 +307,17 @@ describe("PR #2 provider signature security & leakage hardening", () => {
         : undefined,
     ).toBeUndefined();
 
-    // 3. Redacts signatures in error text & counts metadata in estimateTokens
+    // 3. Redacts signatures in JSON, escaped JSON, and key=value error text & counts nested metadata in estimateTokens
     expect(
       redactProviderSignaturesFromError(
         'bad request {"thoughtSignature":"ABCDEF1234567890ABCDEF"}',
       ),
     ).toContain("[REDACTED_SIGNATURE]");
+    expect(
+      redactProviderSignaturesFromError(
+        'nested \\"signature\\":\\"ESCAPED_SECRET_SIG_1234567890\\" and redactedContent=RAW_KV_SECRET_BLOB_9876543210',
+      ),
+    ).not.toMatch(/ESCAPED_SECRET_SIG|RAW_KV_SECRET_BLOB/);
 
     const baseTok = estimateTokens(
       [{ role: "assistant", content: "ok", calls: [] }],
@@ -332,7 +337,7 @@ describe("PR #2 provider signature security & leakage hardening", () => {
             },
           ],
           reasoningProviderMetadata: {
-            anthropic: { redactedData: "R".repeat(4000) },
+            anthropic: { redactedData: [["R".repeat(4000)]] },
           },
         },
       ],

@@ -352,6 +352,17 @@ export class ThreadStore {
   private load(): void {
     if (!fs.existsSync(this.storePath)) return;
 
+    if (process.platform !== "win32") {
+      try {
+        const mode = fs.statSync(this.storePath).mode & 0o777;
+        if ((mode & 0o077) !== 0) {
+          fs.chmodSync(this.storePath, 0o600);
+        }
+      } catch (err) {
+        console.error("[doppo] Failed to tighten threads.json permissions:", err);
+      }
+    }
+
     let parsed: Partial<PersistedStore>;
     try {
       const raw = fs.readFileSync(this.storePath, "utf8");

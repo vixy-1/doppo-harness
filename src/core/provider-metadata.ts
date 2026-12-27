@@ -170,10 +170,40 @@ export function mergeProviderMetadata(
 }
 
 /**
- * True when `metadata` contains an Anthropic cryptographic thinking signature
- * (`anthropic.signature`), which covers the verbatim thinking text and would
- * be invalidated by text truncation.
+ * True when `metadata` contains any cryptographic thinking signature
+ * (`anthropic.signature`, `google.thoughtSignature`, or
+ * `openai.reasoningEncryptedContent`), which covers the verbatim thinking text
+ * and would be invalidated by text truncation.
  */
+export function hasSignedThinkingMetadata(
+  metadata: Record<string, unknown> | undefined,
+): boolean {
+  if (!metadata) return false;
+  if (
+    isPlainRecord(metadata.anthropic) &&
+    typeof metadata.anthropic.signature === "string" &&
+    metadata.anthropic.signature.length > 0
+  ) {
+    return true;
+  }
+  if (
+    isPlainRecord(metadata.google) &&
+    typeof metadata.google.thoughtSignature === "string" &&
+    metadata.google.thoughtSignature.length > 0
+  ) {
+    return true;
+  }
+  if (
+    isPlainRecord(metadata.openai) &&
+    typeof metadata.openai.reasoningEncryptedContent === "string" &&
+    metadata.openai.reasoningEncryptedContent.length > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Alias kept for Anthropic-specific callers. */
 export function hasAnthropicThinkingSignature(
   metadata: Record<string, unknown> | undefined,
 ): boolean {
@@ -239,42 +269,51 @@ export function stripToolCallsForLog(calls: readonly ToolCall[]): ToolCall[] {
   }));
 }
 
+function estimateValueChars(value: unknown, depth: number): number {
+  if (depth > MAX_METADATA_DEPTH) return 0;
+  if (typeof value === "string") return value.length;
+  if (Array.isArray(value)) {
+    let chars = 0;
+    for (const item of value) {
+      chars += estimateValueChars(item, depth + 1);
+    }
+    return chars;
+  }
+  if (isPlainRecord(value)) {
+    let chars = 0;
+    for (const [k, v] of Object.entries(value)) {
+      chars += k.length + estimateValueChars(v, depth + 1);
+    }
+    return chars;
+  }
+  return 0;
+}
+
 /**
  * Estimates total character length of string fields inside a provider metadata
- * object so `estimateMessageTokens` reflects large `redactedData` / signature
- * payloads against `effectiveCompactionThreshold`.
+ * object (including nested arrays) so `estimateMessageTokens` reflects large
+ * `redactedData` / signature payloads against `effectiveCompactionThreshold`.
  */
 export function estimateProviderMetadataChars(
   metadata: Record<string, unknown> | undefined,
   depth = 0,
 ): number {
   if (!metadata || depth > MAX_METADATA_DEPTH) return 0;
-  let chars = 0;
-  for (const [k, v] of Object.entries(metadata)) {
-    chars += k.length;
-    if (typeof v === "string") {
-      chars += v.length;
-    } else if (Array.isArray(v)) {
-      for (const item of v) {
-        if (typeof item === "string") chars += item.length;
-        else if (isPlainRecord(item)) {
-          chars += estimateProviderMetadataChars(item, depth + 1);
-        }
-      }
-    } else if (isPlainRecord(v)) {
-      chars += estimateProviderMetadataChars(v, depth + 1);
-    }
-  }
-  return chars;
+  return estimateValueChars(metadata, depth);
 }
 
-const PROVIDER_SIGNATURE_ERROR_RE =
-  /("(?:signature|redactedData|redacted_data|thoughtSignature|thought_signature|reasoningEncryptedContent)"\s*:\s*")([^"]{16,})(")/gi;
+const PROVIDER_SIGNATURE_JSON_RE =
+  /(\\"|")((?:signature|redactedData|redacted_data|redactedContent|redacted_content|thoughtSignature|thought_signature|reasoningEncryptedContent))\1(\s*:\s*)(\\"|")([^"\\]{16,})\4/gi;
+const PROVIDER_SIGNATURE_KV_RE =
+  /(\b(?:signature|redactedData|redacted_data|redactedContent|redacted_content|thoughtSignature|thought_signature|reasoningEncryptedContent)\s*=\s*)([^\s,;'"`&]{16,})/gi;
 
 /**
  * Scrubs echoed cryptographic signatures / redacted thinking blobs from raw
- * provider error strings before surfacing them to SSE or logs.
+ * provider error strings (both JSON, escaped JSON, and key=value forms) before
+ * surfacing them to SSE, journals, or logs.
  */
 export function redactProviderSignaturesFromError(message: string): string {
-  return message.replace(PROVIDER_SIGNATURE_ERROR_RE, "$1[REDACTED_SIGNATURE]$3");
+  return message
+    .replace(PROVIDER_SIGNATURE_JSON_RE, "$1$2$1$3$4[REDACTED_SIGNATURE]$4")
+    .replace(PROVIDER_SIGNATURE_KV_RE, "$1[REDACTED_SIGNATURE]");
 }

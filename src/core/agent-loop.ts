@@ -28,8 +28,9 @@ import {
 } from "./context-manager.js";
 import type { LlmClient } from "./llm-client.js";
 import {
-  hasAnthropicThinkingSignature,
+  hasSignedThinkingMetadata,
   mergeProviderMetadata,
+  redactProviderSignaturesFromError,
   stripToolCallsForLog,
 } from "./provider-metadata.js";
 import type { Session } from "./session.js";
@@ -1378,7 +1379,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       // Keep thinking on every assistant turn (tool-call and non-tool-call)
       // while enforcing signature integrity: never pair truncated thinking text
       // with a cryptographic signature (drop both if over signed ceiling).
-      const hasSignedThinking = hasAnthropicThinkingSignature(turnReasoningMetadata);
+      const hasSignedThinking = hasSignedThinkingMetadata(turnReasoningMetadata);
       if (hasSignedThinking) {
         if (!turnReasoningTruncated) {
           if (turnReasoning.trim().length > 0) {
@@ -2527,7 +2528,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       emit({ type: "notice", text: "停止しました" });
     } else {
       endReason = "error";
-      endError = err instanceof Error ? err.message : String(err);
+      endError = redactProviderSignaturesFromError(
+        err instanceof Error ? err.message : String(err),
+      );
       emit({ type: "error", text: endError });
       reporter?.error?.(endError);
     }
