@@ -98,6 +98,8 @@ export class Session implements SessionState {
   extraDirs: string[] = [];
   /** Skill applied to this thread (/skills), persisted per thread. */
   activeSkill: ActiveSkill | null = null;
+  /** Deterministic crash-recovery context injected at the tail on resume. */
+  recoveryContext = "";
   fileChanges: FileChangeRecord[] = [];
   totalUsage: TurnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   lastTurn = 0;
@@ -193,6 +195,11 @@ export class Session implements SessionState {
     this.activeSkill = skill ? { name: skill.name, content: skill.content } : null;
   }
 
+  /** Attaches or clears deterministic crash-recovery context for tail injection. */
+  setRecoveryContext(content: string): void {
+    this.recoveryContext = typeof content === "string" ? content : "";
+  }
+
   /**
    * /clear semantics: wipe the conversation history and token aggregates while
    * keeping settings-independent state (scratchpad, GOAL, staged file changes,
@@ -209,6 +216,7 @@ export class Session implements SessionState {
     // stale range map would keep authorizing edits for files never read in
     // the fresh conversation.
     this.partialReads.clear();
+    this.recoveryContext = "";
     this.verification.resetForClear();
   }
 
@@ -231,6 +239,7 @@ export class Session implements SessionState {
     next.projectRules = this.projectRules;
     next.extraDirs = [...this.extraDirs];
     next.activeSkill = this.activeSkill ? { ...this.activeSkill } : null;
+    next.recoveryContext = this.recoveryContext;
     next.fileChanges = this.fileChanges.map((f) => ({ ...f }));
     next.totalUsage = { ...this.totalUsage };
     next.lastTurn = this.lastTurn;
@@ -340,6 +349,7 @@ export class Session implements SessionState {
     this.circuitState = { ...DEFAULT_CIRCUIT_STATE };
     this.readTracker.clear();
     this.partialReads.clear();
+    this.recoveryContext = "";
     this.verification.resetForClear();
   }
 

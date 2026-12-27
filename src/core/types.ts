@@ -229,6 +229,8 @@ export interface SessionState {
   readonly extraDirs?: readonly string[];
   /** Skill applied to this thread via /skills; injected at the tail only. */
   readonly activeSkill?: ActiveSkill | null;
+  /** Deterministic crash-recovery journal context injected at the tail on resume. */
+  readonly recoveryContext?: string;
 }
 
 /** A skill body loaded on demand (/skills or read_skill) for this thread. */

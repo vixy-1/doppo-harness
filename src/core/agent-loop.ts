@@ -60,6 +60,7 @@ import { distillMemoriesWithLlm } from "./memory-distiller.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import type { BehavioralRubricLogPayload } from "./behavioral-rubric.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
+import type { RunJournal } from "./run-journal.js";
 import { calculateUsageCost } from "./cost-tracker.js";
 import type { RunAuditorFn } from "./auditor.js";
 import {
@@ -143,6 +144,8 @@ export interface RunAgentLoopParams {
   frozenVerification?: FreezeVerificationInput;
   /** Maximum stale/unverified completion retry nudges per run (default 2). */
   maxVerificationRetries?: number;
+  /** Optional append-only durable run journal for crash recovery. */
+  runJournal?: RunJournal;
   /**
    * Explicitly opt into appending the model-specific static prompt directive to
    * the system prompt. Left `undefined` by default so the system prefix stays
@@ -816,6 +819,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
       error: initVerify.error,
     };
+  }
+  if (params.runJournal) {
+    params.runJournal.recordRunStarted(rootDir);
+    const frozenInit = session.verification.getFrozenSpec();
+    if (frozenInit) {
+      params.runJournal.recordVerificationFrozen({
+        turn: 0,
+        revision: frozenInit.revision,
+        specHash: frozenInit.specHash,
+        command: frozenInit.command,
+        targets: frozenInit.targets,
+      });
+    }
   }
   // Auto-compaction backoff state. Without this, a history that is still over
   // the threshold immediately after a compaction re-summarizes every turn.
@@ -1764,11 +1780,11 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       ): Promise<ToolOutcome> => {
         const toolStart = Date.now();
         const dup = dedup.findDuplicate(call.name, parsedArgs, turn);
+        const targetPaths = !dup.duplicate
+          ? extractCheckpointTargetPaths(call.name, parsedArgs)
+          : [];
         if (!dup.duplicate && turnCheckpointId && params.checkpointStore) {
-          for (const targetPath of extractCheckpointTargetPaths(
-            call.name,
-            parsedArgs,
-          )) {
+          for (const targetPath of targetPaths) {
             params.checkpointStore.snapshotFileIfNeeded(
               turnCheckpointId,
               rootDir,
@@ -1776,6 +1792,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             );
           }
         }
+        const journalBeforeHashes =
+          !dup.duplicate && params.runJournal
+            ? params.runJournal.recordToolIntent({
+                turn,
+                callId: call.id,
+                toolName: call.name,
+                argsSummary: argsSummary(call.arguments),
+                hasSideEffects: isWorkspaceMutatingTool(call.name),
+                targetPaths,
+                rootDir,
+              })
+            : undefined;
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
@@ -1788,7 +1816,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             controller: session.verification,
             toolName: call.name,
             parsedArgs,
-            targetPaths: extractCheckpointTargetPaths(call.name, parsedArgs),
+            targetPaths,
             rawOk: rawResult.ok,
             rawOutput: rawResult.output,
             turn,
@@ -1797,6 +1825,30 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           });
           effectiveOk = post.ok;
           effectiveOutput = post.output;
+        }
+        if (!dup.duplicate && params.runJournal) {
+          params.runJournal.recordToolResult({
+            turn,
+            callId: call.id,
+            toolName: call.name,
+            ok: effectiveOk,
+            outputSummary: effectiveOutput,
+            durationMs: Date.now() - toolStart,
+            ...(journalBeforeHashes !== undefined
+              ? { beforeHashes: journalBeforeHashes }
+              : {}),
+            rootDir,
+          });
+          const latestPass = session.verification.getLastPass();
+          if (latestPass && latestPass.turn === turn) {
+            params.runJournal.recordVerificationPassed({
+              turn,
+              revision: latestPass.revision,
+              specHash: latestPass.specHash,
+              command: latestPass.command,
+              targetHashes: latestPass.targetHashes,
+            });
+          }
         }
         if (effectiveOk) {
           toolSucceededThisRun = true;
@@ -2230,6 +2282,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
                 rootDir,
               );
             await flushVerificationAudit(turn);
+            if (params.runJournal && verifyRec.passed && verifyRec.pass) {
+              params.runJournal.recordVerificationPassed({
+                turn,
+                revision: verifyRec.pass.revision,
+                specHash: verifyRec.pass.specHash,
+                command: verifyRec.pass.command,
+                targetHashes: verifyRec.pass.targetHashes,
+              });
+            }
             const verifyOk = verifyRec.passed;
             if (verifyOk) {
               toolSucceededThisRun = true;
@@ -2401,6 +2462,11 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         finishMaxSteps();
       }
     }
+    params.runJournal?.recordRunCompleted({
+      endReason,
+      totalTurns,
+      ...(endError !== undefined ? { error: endError } : {}),
+    });
   } catch (err) {
     endThinking();
     if (abortSignal.aborted) {

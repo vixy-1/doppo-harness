@@ -480,6 +480,16 @@ export interface ContextManagerOptions {
  * Context reduction happens elsewhere: immediate truncation at tool execution,
  * then bulk auto-compaction at the threshold (OpenCode "prefix-cache-safe" model).
  */
+export class RecoveryContextProvider implements ContextProvider {
+  readonly name = "journal-recovery";
+
+  provide(session: SessionState): string | null {
+    const content = session.recoveryContext?.trim();
+    if (!content) return null;
+    return content;
+  }
+}
+
 export class ContextManager {
   private readonly maxOutputChars: number;
   private readonly providers: ContextProvider[];
@@ -495,6 +505,7 @@ export class ContextManager {
         new ProjectRulesContextProvider(),
         new MemoryContextProvider(),
         new SkillContextProvider(),
+        new RecoveryContextProvider(),
       ];
   }
 
