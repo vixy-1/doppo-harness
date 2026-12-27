@@ -13,6 +13,7 @@ import {
   type OnGateDecisionFn,
 } from "./safety/pre-tool-gate.js";
 import type { BehavioralRubricLogPayload } from "../core/behavioral-rubric.js";
+import type { ResponseFormat } from "../core/model-profile-variants.js";
 
 export interface BashApprovalRequest {
   command: string;
@@ -55,6 +56,8 @@ export interface ToolContext {
   onGateDecision?: OnGateDecisionFn;
   /** Optional observer for structured Behavioral Rubric writes (JSONL logging). */
   onBehavioralRubric?: (entry: BehavioralRubricLogPayload) => void;
+  /** Default verbosity for read-family tools supplied by the active model profile variant. */
+  defaultResponseFormat?: ResponseFormat;
 }
 
 export interface ToolExecutionResult {

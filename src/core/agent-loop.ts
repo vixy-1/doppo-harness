@@ -608,6 +608,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         );
       });
     },
+    ...(params.enableModelAdaptation === true
+      ? { defaultResponseFormat: modelProfile.variant.responseFormatDefault }
+      : {}),
   };
 
   // Adapt tool surface per model family on real runs (opt-in via

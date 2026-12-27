@@ -4,8 +4,13 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { resolveReadPath } from "./safety/read-paths.js";
 import { isWithinRoot } from "./safety/path-utils.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const DEFAULT_LIMIT = 100;
+const CONCISE_DEFAULT_LIMIT = 30;
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -19,6 +24,7 @@ const FindFilesInputSchema = z.object({
   pattern: z.string().trim().min(1).max(500),
   path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(2000).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 
 type FindFilesInput = z.infer<typeof FindFilesInputSchema>;
@@ -120,10 +126,16 @@ export function createFindFilesTool(): HarnessTool<FindFilesInput> {
       "ファイル名・パス検索の既定ツール（検索は bash より常にこちら）。glob または部分一致で検索（例: **/*.ts, controller）し、node_modules/.git/dist/.harness-backups を除外。",
     inputSchema: FindFilesInputSchema,
     async execute(args, ctx) {
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
       const baseDir = args.path
         ? resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path)
         : ctx.rootDir;
-      const limit = args.limit ?? DEFAULT_LIMIT;
+      const limit =
+        args.limit ??
+        (format === "concise" ? CONCISE_DEFAULT_LIMIT : DEFAULT_LIMIT);
       const hasGlob = /[*?\[]/.test(args.pattern);
       let matcher: RegExp | null = null;
       if (hasGlob) {

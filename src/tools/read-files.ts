@@ -4,15 +4,22 @@ import type { HarnessTool, ToolContext } from "./registry.js";
 import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
 import { readBlockedReason } from "./safety/sensitive-paths.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const MAX_FILES = 10;
 const DEFAULT_MAX_LINES_PER_FILE = 400;
+const CONCISE_MAX_LINES_PER_FILE = 120;
 const MAX_TOTAL_CHARS = 24_000;
+const CONCISE_MAX_TOTAL_CHARS = 12_000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 const ReadFilesInputSchema = z.object({
   paths: z.array(z.string().trim().min(1).max(1024)).min(1).max(MAX_FILES),
   max_lines_per_file: z.number().int().min(1).max(2000).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 
 type ReadFilesInput = z.infer<typeof ReadFilesInputSchema>;
@@ -171,7 +178,17 @@ export function createReadFilesTool(): HarnessTool<ReadFilesInput> {
       "複数ファイル（最大10件）一括読み取りの既定ツール（bash より常にこちら）。行番号付きで最大400行/件まで取得し、超過分は offset/limit 付きの read_file で補完。",
     inputSchema: ReadFilesInputSchema,
     async execute(args, ctx) {
-      const maxLines = args.max_lines_per_file ?? DEFAULT_MAX_LINES_PER_FILE;
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const isConcise = format === "concise";
+      const totalCharsBudget = isConcise
+        ? CONCISE_MAX_TOTAL_CHARS
+        : MAX_TOTAL_CHARS;
+      const maxLines =
+        args.max_lines_per_file ??
+        (isConcise ? CONCISE_MAX_LINES_PER_FILE : DEFAULT_MAX_LINES_PER_FILE);
       const sections: FileSection[] = [];
 
       for (const relPath of args.paths) {
@@ -186,7 +203,7 @@ export function createReadFilesTool(): HarnessTool<ReadFilesInput> {
         const header = `===== ${section.path} =====`;
         let block = `${header}\n${section.body}`;
         let fitBudget = true;
-        const remaining = MAX_TOTAL_CHARS - used;
+        const remaining = totalCharsBudget - used;
         if (block.length > remaining) {
           if (parts.length > 0) {
             // Later sections that do not fit are skipped entirely.
@@ -195,7 +212,7 @@ export function createReadFilesTool(): HarnessTool<ReadFilesInput> {
           }
           // Even the FIRST file obeys the budget: truncate it cleanly so a
           // single oversized file cannot flood the context on its own.
-          const note = `\n…(truncated: 合計文字数上限 ${MAX_TOTAL_CHARS} に達しました。read_file で個別に取得してください)`;
+          const note = `\n…(truncated: 合計文字数上限 ${totalCharsBudget} に達しました。read_file で個別に取得してください)`;
           block =
             sliceCodePointSafe(block, Math.max(0, remaining - note.length)) +
             note;
@@ -221,7 +238,7 @@ export function createReadFilesTool(): HarnessTool<ReadFilesInput> {
 
       let output = parts.join("\n\n");
       if (omitted > 0) {
-        output += `\n\n…(合計文字数上限 ${MAX_TOTAL_CHARS} に達したため ${omitted} ファイルを省略。read_file で個別に取得してください)`;
+        output += `\n\n…(合計文字数上限 ${totalCharsBudget} に達したため ${omitted} ファイルを省略。read_file で個別に取得してください)`;
       }
       return { ok: true, output };
     },

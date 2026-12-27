@@ -1,6 +1,12 @@
 import { getModelPreset } from "../config/model-catalog.js";
 import type { Settings } from "../config/settings.js";
 import { ToolRegistry } from "../tools/registry.js";
+import {
+  applyToolDescriptionOverrides,
+  buildFrozenVariant,
+  type ModelProfileVariant,
+  type ResponseFormat,
+} from "./model-profile-variants.js";
 
 export type ModelFamily =
   | "claude"
@@ -36,6 +42,12 @@ export interface ModelProfile {
    * hardcoding; profiles can flip this to `false` to opt out cleanly.
    */
   replayToolReasoning: boolean;
+  /**
+   * Versioned, immutable per-model profile variant layered on top of the
+   * shared core prompt (never a separate full system prompt, never mutated at
+   * runtime).
+   */
+  readonly variant: ModelProfileVariant;
 }
 
 type FamilySettings = Pick<Settings, "provider" | "model" | "compat_provider">;
@@ -121,50 +133,111 @@ export function detectModelFamily(settings: FamilySettings): ModelFamily {
   return familyFromProvider(settings);
 }
 
-const PROFILES: Record<ModelFamily, ModelProfile> = {
-  claude: {
+function freezeProfile(
+  profile: Omit<ModelProfile, "variant"> & {
+    readonly variantVersion: string;
+    readonly promptFragments: readonly string[];
+    readonly toolDescriptionOverrides?: Readonly<Record<string, string>>;
+    readonly responseFormatDefault: ResponseFormat;
+  },
+): ModelProfile {
+  const variant = buildFrozenVariant({
+    version: profile.variantVersion,
+    modelFamily: profile.family,
+    promptFragments: profile.promptFragments,
+    toolDescriptionOverrides: profile.toolDescriptionOverrides ?? {},
+    responseFormatDefault: profile.responseFormatDefault,
+  });
+  return Object.freeze({
+    family: profile.family,
+    preferredEditTool: profile.preferredEditTool,
+    minReasoningMaxTokens: profile.minReasoningMaxTokens,
+    maxToolOutputChars: profile.maxToolOutputChars,
+    promptDirective: profile.promptDirective,
+    parseErrorHint: profile.parseErrorHint,
+    excludedTools: Object.freeze([...profile.excludedTools]),
+    replayToolReasoning: profile.replayToolReasoning,
+    variant,
+  });
+}
+
+const CLAUDE_FRAGMENTS = [
+  "<model_adaptation>",
+  "- 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集前に必ず read_file で対象を確認する。",
+  "- 独立した読み取りは1ターンで read_file を並列実行する。",
+  "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は、edit_file / edit_range の verify_on_success: { command } で条件付き先出しできる（前提通過時のみ自動実行し1ターン削減）。",
+  "- 最終報告は実行した検証とファイルパス・行番号の根拠に基づき簡潔に述べる。",
+  "</model_adaptation>",
+] as const;
+
+const OPENAI_FRAGMENTS = [
+  "[model_adaptation] 編集は apply_patch を優先し、単一編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。編集直後に確定した検証コマンドを実行する場合は edit_file / edit_range の verify_on_success: { command } で条件付き先出しできる。冗長な中間説明を避け、変更後は速やかに検証コマンドへ進む。独立した read_file は並列実行する。",
+] as const;
+
+const GEMINI_FRAGMENTS = [
+  "[model_adaptation] 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_file / edit_range の verify_on_success: { command } を併用できる。ツール出力に現れた事実のみを根拠とし、スキーマに厳密に従う。推測で補完しない。",
+] as const;
+
+const DEEPSEEK_FRAGMENTS = [
+  "[model_adaptation]",
+  "- 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集前に必ず read_file で対象行を確認する。",
+  "- edit_file の search は対象行と前後1〜2行の短い一意な文字列にし、read_file の行番号プレフィックス（`12 | ` 等）を絶対に search / replace / start_text / end_text に含めない。",
+  "- 独立した read_file は1ターンで並列実行し、同一ファイルを繰り返し読み直さず最小ターンで編集と検証へ進む。",
+  "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_file / edit_range の verify_on_success: { command } に指定し、間の中間ターンを省く。",
+] as const;
+
+const LOCAL_FRAGMENTS = [
+  "[model_adaptation] 1ステップ1目的を守り、編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。出力は簡潔に保つ。",
+] as const;
+
+const GENERIC_FRAGMENTS = [
+  "[model_adaptation] 必要最小限の手順で進め、編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。",
+] as const;
+
+const PROFILES: Readonly<Record<ModelFamily, ModelProfile>> = Object.freeze({
+  claude: freezeProfile({
     family: "claude",
     preferredEditTool: "edit_file",
     minReasoningMaxTokens: 16_384,
     maxToolOutputChars: 16_000,
-    promptDirective: [
-      "<model_adaptation>",
-      "- 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集前に必ず read_file で対象を確認する。",
-      "- 独立した読み取りは1ターンで read_file を並列実行する。",
-      "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は、edit_file / edit_range の verify_on_success: { command } で条件付き先出しできる（前提通過時のみ自動実行し1ターン削減）。",
-      "- 最終報告は実行した検証とファイルパス・行番号の根拠に基づき簡潔に述べる。",
-      "</model_adaptation>",
-    ].join("\n"),
+    promptDirective: CLAUDE_FRAGMENTS.join("\n"),
     parseErrorHint:
       "ツール呼び出しは正しい JSON として出力し、文字列内のダブルクォートは必ずエスケープしてください。",
     excludedTools: ["apply_patch"],
     replayToolReasoning: true,
-  },
-  openai: {
+    variantVersion: "1.0.0",
+    promptFragments: CLAUDE_FRAGMENTS,
+    responseFormatDefault: "detailed",
+  }),
+  openai: freezeProfile({
     family: "openai",
     preferredEditTool: "apply_patch",
     minReasoningMaxTokens: 16_384,
     maxToolOutputChars: 16_000,
-    promptDirective:
-      "[model_adaptation] 編集は apply_patch を優先し、単一編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。編集直後に確定した検証コマンドを実行する場合は edit_file / edit_range の verify_on_success: { command } で条件付き先出しできる。冗長な中間説明を避け、変更後は速やかに検証コマンドへ進む。独立した read_file は並列実行する。",
+    promptDirective: OPENAI_FRAGMENTS.join("\n"),
     parseErrorHint:
       "ツール引数は厳密な JSON で出力し、文字列内のダブルクォートをエスケープしてください。",
     excludedTools: [],
     replayToolReasoning: true,
-  },
-  gemini: {
+    variantVersion: "1.0.0",
+    promptFragments: OPENAI_FRAGMENTS,
+    responseFormatDefault: "detailed",
+  }),
+  gemini: freezeProfile({
     family: "gemini",
     preferredEditTool: "edit_file",
     minReasoningMaxTokens: 16_384,
     maxToolOutputChars: 16_000,
-    promptDirective:
-      "[model_adaptation] 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_file / edit_range の verify_on_success: { command } を併用できる。ツール出力に現れた事実のみを根拠とし、スキーマに厳密に従う。推測で補完しない。",
+    promptDirective: GEMINI_FRAGMENTS.join("\n"),
     parseErrorHint:
       "スキーマに一致する有効な JSON のみを出力し、文字列内のダブルクォートをエスケープしてください。",
     excludedTools: ["apply_patch"],
     replayToolReasoning: true,
-  },
-  deepseek: {
+    variantVersion: "1.0.0",
+    promptFragments: GEMINI_FRAGMENTS,
+    responseFormatDefault: "detailed",
+  }),
+  deepseek: freezeProfile({
     family: "deepseek",
     preferredEditTool: "edit_file",
     minReasoningMaxTokens: 16_384,
@@ -173,13 +246,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
     // in read_file, stripping the middle lines and forcing extra read/retry
     // turns or read-before-edit failures on DeepSeek.
     maxToolOutputChars: 16_000,
-    promptDirective: [
-      "[model_adaptation]",
-      "- 編集は edit_file を既定とし、edit_range（行範囲＋両端行引用）は大ファイル・長い置換・行範囲が明確な時だけ使う。編集前に必ず read_file で対象行を確認する。",
-      "- edit_file の search は対象行と前後1〜2行の短い一意な文字列にし、read_file の行番号プレフィックス（`12 | ` 等）を絶対に search / replace / start_text / end_text に含めない。",
-      "- 独立した read_file は1ターンで並列実行し、同一ファイルを繰り返し読み直さず最小ターンで編集と検証へ進む。",
-      "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_file / edit_range の verify_on_success: { command } に指定し、間の中間ターンを省く。",
-    ].join("\n"),
+    promptDirective: DEEPSEEK_FRAGMENTS.join("\n"),
     parseErrorHint:
       "JSON のダブルクォートをエスケープし、ファイル読み取りには read_file を使用して再試行してください。",
     // Rationale for excluding `apply_patch`, `spawn_subagent`, `spawn_worker` on DeepSeek:
@@ -188,32 +255,47 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
     // 3. `spawn_subagent`: adds nested tool-loop overhead and extra tool-schema tokens when DeepSeek can already invoke parallel `read_file` / `read_files` / `grep_search` in a single turn.
     excludedTools: ["apply_patch", "spawn_subagent", "spawn_worker"],
     replayToolReasoning: true,
-  },
-  local: {
+    variantVersion: "1.0.0",
+    promptFragments: DEEPSEEK_FRAGMENTS,
+    toolDescriptionOverrides: {
+      read_file:
+        "ファイル読み取りの既定ツール（読み取りは bash より常にこちら）。既定は concise 出力；詳細が必要な範囲は offset / limit または response_format:\"detailed\" で取得する。",
+    },
+    responseFormatDefault: "concise",
+  }),
+  local: freezeProfile({
     family: "local",
     preferredEditTool: "edit_file",
     minReasoningMaxTokens: 8_192,
     maxToolOutputChars: 8_000,
-    promptDirective:
-      "[model_adaptation] 1ステップ1目的を守り、編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。出力は簡潔に保つ。",
+    promptDirective: LOCAL_FRAGMENTS.join("\n"),
     parseErrorHint:
       "簡潔で有効な JSON を出力し、文字列内のダブルクォートをエスケープしてください。",
     excludedTools: ["apply_patch", "spawn_subagent", "spawn_worker"],
     replayToolReasoning: true,
-  },
-  generic: {
+    variantVersion: "1.0.0",
+    promptFragments: LOCAL_FRAGMENTS,
+    toolDescriptionOverrides: {
+      read_file:
+        "ファイル読み取りの既定ツール（読み取りは bash より常にこちら）。既定は concise 出力；必要箇所だけ offset / limit で読む。",
+    },
+    responseFormatDefault: "concise",
+  }),
+  generic: freezeProfile({
     family: "generic",
     preferredEditTool: "edit_file",
     minReasoningMaxTokens: 12_288,
     maxToolOutputChars: 16_000,
-    promptDirective:
-      "[model_adaptation] 必要最小限の手順で進め、編集は edit_file を既定とする（edit_range は大ファイル・長い置換・行範囲が明確な時だけ使う）。",
+    promptDirective: GENERIC_FRAGMENTS.join("\n"),
     parseErrorHint:
       "有効な JSON でツールを呼び出し、文字列内のダブルクォートをエスケープしてください。",
     excludedTools: [],
     replayToolReasoning: true,
-  },
-};
+    variantVersion: "1.0.0",
+    promptFragments: GENERIC_FRAGMENTS,
+    responseFormatDefault: "detailed",
+  }),
+});
 
 const MAX_EFFECTIVE_OUTPUT_TOKENS = 200_000;
 
@@ -371,14 +453,23 @@ export function applyEditFormatToProfile(
             "- 独立した read_file は1ターンで並列実行し、同一ファイルを繰り返し読み直さず最小ターンで編集と検証へ進む。",
             "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_file の verify_on_success: { command } に指定し、間の中間ターンを省く。",
           ].join("\n");
-    return {
+    return Object.freeze({
       ...profile,
       preferredEditTool: "edit_file",
       promptDirective: directive,
-      excludedTools: Array.from(
-        new Set([...profile.excludedTools, "edit_range", "apply_patch"]),
+      excludedTools: Object.freeze(
+        Array.from(
+          new Set([...profile.excludedTools, "edit_range", "apply_patch"]),
+        ),
       ),
-    };
+      variant: buildFrozenVariant({
+        version: `${profile.variant.version}+edit_file`,
+        modelFamily: profile.family,
+        promptFragments: directive.split("\n"),
+        toolDescriptionOverrides: profile.variant.toolDescriptionOverrides,
+        responseFormatDefault: profile.variant.responseFormatDefault,
+      }),
+    });
   }
   const directive =
     profile.family === "claude"
@@ -398,14 +489,23 @@ export function applyEditFormatToProfile(
           "- 独立した read_file は1ターンで並列実行し、同一ファイルを繰り返し読み直さず最小ターンで編集と検証へ進む。",
           "- 編集成功直後に確定した検証コマンド（typecheck / test 等）を実行する場合は edit_range の verify_on_success: { command } に指定し、間の中間ターンを省く。",
         ].join("\n");
-  return {
+  return Object.freeze({
     ...profile,
     preferredEditTool: "edit_range",
     promptDirective: directive,
-    excludedTools: Array.from(
-      new Set([...profile.excludedTools, "edit_file", "apply_patch"]),
+    excludedTools: Object.freeze(
+      Array.from(
+        new Set([...profile.excludedTools, "edit_file", "apply_patch"]),
+      ),
     ),
-  };
+    variant: buildFrozenVariant({
+      version: `${profile.variant.version}+edit_range`,
+      modelFamily: profile.family,
+      promptFragments: directive.split("\n"),
+      toolDescriptionOverrides: profile.variant.toolDescriptionOverrides,
+      responseFormatDefault: profile.variant.responseFormatDefault,
+    }),
+  });
 }
 
 /**
@@ -433,19 +533,23 @@ export function filterRegistryForEditFormat(
 }
 
 /**
- * Returns a cloned registry with the profile's `excludedTools` omitted. The
- * source registry is never mutated so the shared base stays intact across runs.
+ * Returns a cloned registry with the profile's `excludedTools` omitted and
+ * `variant.toolDescriptionOverrides` applied. The source registry is never
+ * mutated so the shared base stays intact across runs.
  */
 export function adaptRegistryForModel(
   registry: ToolRegistry,
   profile: ModelProfile,
 ): ToolRegistry {
   const excluded = new Set(profile.excludedTools);
+  const kept = registry.list().filter((t) => !excluded.has(t.name));
+  const overridden = applyToolDescriptionOverrides(
+    kept,
+    profile.variant.toolDescriptionOverrides,
+  );
   const adapted = new ToolRegistry();
-  for (const t of registry.list()) {
-    if (!excluded.has(t.name)) {
-      adapted.register(t);
-    }
+  for (const t of overridden) {
+    adapted.register(t);
   }
   return adapted;
 }

@@ -5,8 +5,14 @@ import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
 import { evaluateReadGate } from "./safety/sensitive-paths.js";
 import { formatGateError, recordGateDecision } from "./safety/pre-tool-gate.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const DEFAULT_MAX_LINES = 2000;
+const CONCISE_DEFAULT_MAX_LINES = 200;
+const CONCISE_MAX_OUTPUT_CHARS = 16_000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 /** Strict cap on the returned text so one call cannot flood the context. */
 export const READ_FILE_MAX_OUTPUT_CHARS = 200_000;
@@ -15,6 +21,7 @@ const ReadFileInputSchema = z.object({
   path: z.string().trim().min(1).max(1024),
   offset: z.number().int().min(1).max(10_000_000).optional(),
   limit: z.number().int().min(1).max(100_000).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 
 type ReadFileInput = z.infer<typeof ReadFileInputSchema>;
@@ -92,7 +99,19 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
         };
       }
 
-      const maxLines = args.limit ?? DEFAULT_MAX_LINES;
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const isConcise = format === "concise";
+      const defaultLimit = isConcise
+        ? CONCISE_DEFAULT_MAX_LINES
+        : DEFAULT_MAX_LINES;
+      const charBudget = isConcise
+        ? CONCISE_MAX_OUTPUT_CHARS
+        : READ_FILE_MAX_OUTPUT_CHARS;
+
+      const maxLines = args.limit ?? defaultLimit;
       const hardEnd = Math.min(total, startIndex + maxLines);
       const key = normalizeFsPath(src);
 
@@ -104,13 +123,13 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
       let outputLines: string[] = [];
       for (let i = startIndex; i < hardEnd; i++) {
         let numbered = `${i + 1} | ${lines[i]!}`;
-        if (numbered.length > READ_FILE_MAX_OUTPUT_CHARS) {
+        if (numbered.length > charBudget) {
           // A single line longer than the whole budget: show it sliced rather
           // than dropping the entire read.
-          numbered = numbered.slice(0, READ_FILE_MAX_OUTPUT_CHARS);
+          numbered = numbered.slice(0, charBudget);
         }
         const cost = numbered.length + (outputLines.length > 0 ? 1 : 0);
-        if (used + cost > READ_FILE_MAX_OUTPUT_CHARS && outputLines.length > 0) {
+        if (used + cost > charBudget && outputLines.length > 0) {
           break;
         }
         outputLines.push(numbered);

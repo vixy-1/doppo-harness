@@ -10,6 +10,10 @@ import {
 } from "./safety/pre-tool-gate.js";
 import { evaluateReadGate } from "./safety/sensitive-paths.js";
 import { getRepoSymbolIndex } from "./repo-map.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -43,6 +47,7 @@ const RepoOverviewInputSchema = z.object({
   max_depth: z.number().int().min(1).max(20).optional(),
   focus_files: z.array(z.string().trim().min(1).max(512)).max(20).optional(),
   token_budget: z.number().int().min(1_024).max(2_048).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 
 type RepoOverviewInput = z.infer<typeof RepoOverviewInputSchema>;
@@ -247,12 +252,21 @@ export function createRepoOverviewTool(): HarnessTool<RepoOverviewInput> {
         return { ok: true, output: "(no files found)" };
       }
 
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const isConcise = format === "concise";
       const sections: string[] = ["=== ディレクトリツリー ===", ...buildTree(files)];
 
+      const effectiveTokenBudget =
+        args.token_budget ?? (isConcise ? 1_024 : undefined);
       const repoMap = getRepoSymbolIndex(governingRoot).buildRankedRepoMap({
         subDir: baseDir,
         ...(args.focus_files ? { focusFiles: args.focus_files } : {}),
-        ...(args.token_budget !== undefined ? { tokenBudget: args.token_budget } : {}),
+        ...(effectiveTokenBudget !== undefined
+          ? { tokenBudget: effectiveTokenBudget }
+          : {}),
         ...(ctx.onGateDecision ? { onGateDecision: ctx.onGateDecision } : {}),
       });
       if (repoMap.text) {
@@ -264,7 +278,7 @@ export function createRepoOverviewTool(): HarnessTool<RepoOverviewInput> {
       }
 
       const withExports = files.filter((f) => f.exports.length > 0);
-      if (withExports.length > 0) {
+      if (withExports.length > 0 && (!isConcise || !repoMap.text)) {
         sections.push("", "=== 主要エクスポート (TS/JS) ===");
         for (const file of withExports) {
           sections.push(`${file.rel}`);

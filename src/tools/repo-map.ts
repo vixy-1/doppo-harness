@@ -13,6 +13,10 @@ import {
 } from "./safety/pre-tool-gate.js";
 import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
 import { evaluateReadGate } from "./safety/sensitive-paths.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const require = createRequire(import.meta.url);
 let cachedTs: typeof ts | null | undefined;
@@ -627,6 +631,7 @@ const FindSymbolSchema = z.object({
   name: z.string().trim().min(1).max(200),
   path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(50).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 type FindSymbolInput = z.infer<typeof FindSymbolSchema>;
 
@@ -655,7 +660,11 @@ export function createFindSymbolTool(): HarnessTool<FindSymbolInput> {
       const index = getRepoSymbolIndex(resolved.matchedRoot);
       const records = index.refresh(resolved.absPath, ctx.onGateDecision);
       const queryLower = args.name.toLowerCase();
-      const limit = args.limit ?? 25;
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const limit = args.limit ?? (format === "concise" ? 10 : 25);
 
       const exact: string[] = [];
       const partial: string[] = [];
@@ -694,6 +703,7 @@ const ReferencesOfSchema = z.object({
   symbol: z.string().trim().min(1).max(200),
   path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(100).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 type ReferencesOfInput = z.infer<typeof ReferencesOfSchema>;
 
@@ -721,7 +731,11 @@ export function createReferencesOfTool(): HarnessTool<ReferencesOfInput> {
       }
       const index = getRepoSymbolIndex(resolved.matchedRoot);
       const records = index.refresh(resolved.absPath, ctx.onGateDecision);
-      const limit = args.limit ?? 40;
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const limit = args.limit ?? (format === "concise" ? 15 : 40);
       const targetName = args.symbol.includes(".")
         ? args.symbol.slice(args.symbol.lastIndexOf(".") + 1)
         : args.symbol;
@@ -753,6 +767,7 @@ export function createReferencesOfTool(): HarnessTool<ReferencesOfInput> {
 const OutlineFileSchema = z.object({
   path: z.string().trim().min(1).max(1024),
   max_symbols: z.number().int().min(1).max(200).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 type OutlineFileInput = z.infer<typeof OutlineFileSchema>;
 
@@ -806,7 +821,11 @@ export function createOutlineFileTool(): HarnessTool<OutlineFileInput> {
       if (parsed.definitions.length === 0) {
         return { ok: true, output: `${rel} (${parsed.lineCount} lines): (no top-level definitions)` };
       }
-      const maxSymbols = args.max_symbols ?? 100;
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const maxSymbols = args.max_symbols ?? (format === "concise" ? 40 : 100);
       const shown = parsed.definitions.slice(0, maxSymbols);
       const lines = [
         `${rel} (${parsed.lineCount} lines, ${parsed.definitions.length} definitions)`,

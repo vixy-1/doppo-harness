@@ -5,10 +5,16 @@ import type { HarnessTool } from "./registry.js";
 import { resolveReadPath } from "./safety/read-paths.js";
 import { isWithinRoot } from "./safety/path-utils.js";
 import { readBlockedReason } from "./safety/sensitive-paths.js";
+import {
+  ResponseFormatSchema,
+  resolveResponseFormat,
+} from "../core/model-profile-variants.js";
 
 const DEFAULT_LIMIT = 50;
+const CONCISE_DEFAULT_LIMIT = 20;
 const MAX_FILE_BYTES = 1_000_000;
 const MAX_LINE_CHARS = 300;
+const CONCISE_MAX_LINE_CHARS = 140;
 const MAX_PATTERN_CHARS = 500;
 const MAX_SEARCH_MS = 5_000;
 /**
@@ -76,6 +82,7 @@ const GrepSearchInputSchema = z.object({
   pattern: z.string().min(1).max(MAX_PATTERN_CHARS),
   path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(1000).optional(),
+  response_format: ResponseFormatSchema.optional(),
 });
 
 type GrepSearchInput = z.infer<typeof GrepSearchInputSchema>;
@@ -145,10 +152,18 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
       const deadline = Date.now() + MAX_SEARCH_MS;
       const timeUp = (): boolean => Date.now() > deadline;
 
+      const format = resolveResponseFormat(
+        args.response_format,
+        ctx.defaultResponseFormat,
+      );
+      const isConcise = format === "concise";
+      const lineCharCap = isConcise ? CONCISE_MAX_LINE_CHARS : MAX_LINE_CHARS;
+
       const baseDir = args.path
         ? resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path)
         : ctx.rootDir;
-      const limit = args.limit ?? DEFAULT_LIMIT;
+      const limit =
+        args.limit ?? (isConcise ? CONCISE_DEFAULT_LIMIT : DEFAULT_LIMIT);
       const results: string[] = [];
       let truncated = false;
 
@@ -228,8 +243,8 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
             // in half, leaving a lone surrogate in the output.
             const lineChars = Array.from(line);
             const shown =
-              lineChars.length > MAX_LINE_CHARS
-                ? `${lineChars.slice(0, MAX_LINE_CHARS).join("")}…`
+              lineChars.length > lineCharCap
+                ? `${lineChars.slice(0, lineCharCap).join("")}…`
                 : line;
             results.push(`${rel}:${i + 1}: ${shown}`);
           }
