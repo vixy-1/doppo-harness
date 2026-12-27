@@ -656,8 +656,9 @@ describe("verification failure summary policy & session lifecycle", () => {
       expect(res.skippedModelCalls).toBe(1);
       expect(session.verification.getLastPass()?.targetHashes["app.mjs"]).toMatch(/^[a-f0-9]{64}$/);
 
-      // Session.clone preserves frozen state independently; clearConversation resets original.
+      // Session.clone preserves frozen state independently; clearConversation and clear both reset it.
       const forked = session.clone();
+      const forked2 = session.clone();
       expect(forked.verification.getStatus()).toBe("frozen");
       expect(forked.verification.getLastPass()?.specHash).toBe(
         session.verification.getFrozenSpec()?.specHash,
@@ -665,6 +666,53 @@ describe("verification failure summary policy & session lifecycle", () => {
       session.clearConversation();
       expect(session.verification.getStatus()).toBe("none");
       expect(forked.verification.getStatus()).toBe("frozen");
+      forked2.clear();
+      expect(forked2.verification.getStatus()).toBe("none");
+      expect(forked2.verification.getLastPass()).toBeNull();
+    });
+  });
+
+  it("hashes --flag=path configs and extensionless node scripts, and hides test code frames even with empty or root-level targets", async () => {
+    await withDisposableDir("doppo-vfreeze-assets-extra-", async (dir) => {
+      fs.writeFileSync(path.join(dir, "foo.ts"), "export const x = 1;\n", "utf8");
+      fs.writeFileSync(path.join(dir, "vitest.custom.config.ts"), "export default {};\n", "utf8");
+      fs.writeFileSync(path.join(dir, "verify_script"), "console.log('OK');\n", "utf8");
+
+      const ctrl1 = new VerificationFreezeController();
+      const f1 = await ctrl1.freeze(
+        { command: "npx vitest run --config=vitest.custom.config.ts", targets: ["foo.ts"], source: "harness" },
+        dir,
+        { bashApprovalMode: "dangerous" },
+      );
+      expect(f1.ok).toBe(true);
+      if (f1.ok) {
+        expect(f1.spec.verifierAssetHashes["vitest.custom.config.ts"]).toMatch(/^[a-f0-9]{64}$/);
+      }
+
+      const ctrl2 = new VerificationFreezeController();
+      const f2 = await ctrl2.freeze(
+        { command: "node verify_script", targets: ["foo.ts"], source: "harness" },
+        dir,
+        { bashApprovalMode: "dangerous" },
+      );
+      expect(f2.ok).toBe(true);
+      if (f2.ok) {
+        expect(f2.spec.verifierAssetHashes["verify_script"]).toMatch(/^[a-f0-9]{64}$/);
+      }
+
+      const raw = [
+        " FAIL  tests/foo.ts > hidden test",
+        "AssertionError: expected 1 to equal 2",
+        " ❯ tests/foo.ts:10:5",
+        " > 10|   const hiddenVal = 42;",
+        "(exit code: 1)",
+      ].join("\n");
+      // Root target `foo.ts` must NOT match `tests/foo.ts`
+      const sRoot = summarizeVerificationFailure(raw, { command: "npm test", authorTargets: ["foo.ts"] });
+      expect(sRoot).not.toContain("hiddenVal = 42");
+      // Empty authorTargets must still hide `tests/...` verifier code frames
+      const sEmpty = summarizeVerificationFailure(raw, { command: "npm test", authorTargets: [] });
+      expect(sEmpty).not.toContain("hiddenVal = 42");
     });
   });
 });

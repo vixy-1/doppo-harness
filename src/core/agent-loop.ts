@@ -793,7 +793,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       ? { frozenVerification: params.frozenVerification }
       : {}),
     rootDir,
-    bashApprovalMode: settings.bash_approval,
+    bashApprovalMode: toolCtx.bashApprovalMode,
     extraDirs: session.extraDirs,
     ...(doppoHome !== undefined ? { doppoHome } : {}),
   });
@@ -2117,7 +2117,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             circuitBreakerTrippedForBash: (cmd) =>
               circuitBreaker.check("bash", { command: cmd }).tripped,
             rootDir,
-            bashApprovalMode: settings.bash_approval,
+            bashApprovalMode: toolCtx.bashApprovalMode,
             extraDirs: session.extraDirs,
             ...(doppoHome !== undefined ? { doppoHome } : {}),
           });
@@ -2154,13 +2154,35 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
                 ? outcome.meta.editedFiles.map((f) => f.path)
                 : [reuseEval.targetPath];
             if (session.verification.getStatus() === "none") {
-              await session.verification.autoFreezeOnFirstReuse(
-                reuseEval.spec,
-                reusedEditedPaths,
-                rootDir,
-                turn,
-              );
+              const autoFrozen =
+                await session.verification.autoFreezeOnFirstReuse(
+                  reuseEval.spec,
+                  reusedEditedPaths,
+                  rootDir,
+                  turn,
+                );
               await flushVerificationAudit(turn);
+              if (!autoFrozen) {
+                metricsDecisionReuseRejections["verifier_asset_modified"] =
+                  (metricsDecisionReuseRejections["verifier_asset_modified"] ?? 0) + 1;
+                await logger.write({
+                  type: "decision_reuse",
+                  timestamp: new Date().toISOString(),
+                  turn,
+                  sourceTool: reuseSourceTool,
+                  targetTool: "bash",
+                  reused: false,
+                  reason: "verifier_asset_modified",
+                });
+                appendToTailToolMessage(
+                  formatReuseSkippedNote(
+                    "verifier_asset_modified",
+                    "failed to capture frozen verifier asset hashes",
+                  ),
+                );
+                i += 1;
+                continue;
+              }
             }
 
             const bashArgs: { command: string; timeout_ms?: number } = {

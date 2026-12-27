@@ -826,11 +826,22 @@ export async function extractVerifierAssetPaths(
     candidates.add("package.json");
   }
 
+  // `node <script>` can invoke an extensionless regular workspace file.
+  if (bin === "node" && tokens[1] && !tokens[1].startsWith("-") && tokens[1] !== "." && tokens[1] !== "./...") {
+    candidates.add(tokens[1]);
+  }
+
   for (const tok of tokens.slice(1)) {
-    if (tok.startsWith("-")) continue;
-    if (tok === "." || tok === "./...") continue;
-    if (isRelativePathLikeToken(tok)) {
-      candidates.add(tok);
+    let candidate = tok;
+    if (tok.startsWith("-")) {
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx === -1) continue;
+      candidate = tok.slice(eqIdx + 1).trim();
+      if (!candidate) continue;
+    }
+    if (candidate === "." || candidate === "./...") continue;
+    if (isRelativePathLikeToken(candidate)) {
+      candidates.add(candidate);
     }
   }
 
@@ -853,9 +864,16 @@ export async function extractVerifierAssetPaths(
       if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
         verified.push(rel);
       }
-    } catch {
-      // Non-existent path token (e.g. a vitest filter pattern) is not a disk asset.
-      continue;
+    } catch (err) {
+      const code =
+        typeof err === "object" && err !== null
+          ? (err as { code?: unknown }).code
+          : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        // Non-existent path token (e.g. a vitest filter pattern) is not a disk asset.
+        continue;
+      }
+      throw err;
     }
   }
   return [...new Set(verified)].sort();

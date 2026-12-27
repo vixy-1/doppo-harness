@@ -340,6 +340,7 @@ export class Session implements SessionState {
     this.circuitState = { ...DEFAULT_CIRCUIT_STATE };
     this.readTracker.clear();
     this.partialReads.clear();
+    this.verification.resetForClear();
   }
 
   getInspectorSnapshot(fallbackMaxSteps: number): InspectorSnapshot {

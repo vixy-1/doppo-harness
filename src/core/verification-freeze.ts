@@ -250,7 +250,15 @@ async function captureVerifierAssetHashes(
   | { ok: true; hashes: Record<string, string> }
   | { ok: false; detail: string }
 > {
-  const assets = await extractVerifierAssetPaths(command, rootDir);
+  let assets: string[];
+  try {
+    assets = await extractVerifierAssetPaths(command, rootDir);
+  } catch (err) {
+    return {
+      ok: false,
+      detail: `cannot inspect verifier asset paths: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   const hashes: Record<string, string> = {};
   for (const rel of assets) {
     if (excludedTargets.has(rel)) continue;
@@ -338,6 +346,8 @@ const NOISE_STACK_RE = /(?:node:internal|node_modules[\\/]|internal\/modules)/;
 const PASSING_NOISE_RE = /^\s*(?:✓|✔|PASS\b|npm notice\b|RUN\s+v\d)/;
 const CODE_FRAME_LINE_RE = /^\s*(?:>\s*)?\d+\s*\||^\s*\|\s*\^+/;
 const SOURCE_LOC_RE = /([A-Za-z0-9_./\\-]+\.(?:[cm]?[jt]sx?|py|go|rs))(?::(\d+)(?::(\d+))?|\((\d+),(\d+)\))/;
+const VERIFIER_TEST_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|^test_[^/]+\.py$|_test\.go$/i;
 
 /**
  * Produces a concise, debuggable failure summary for the author model while
@@ -389,10 +399,13 @@ export function summarizeVerificationFailure(
     if (locMatch?.[1]) {
       const refNorm = normalizeLooseRelPath(locMatch[1]) ?? locMatch[1].replace(/\\/g, "/");
       const isAuthorTarget =
-        normalizedTargets.size === 0 ||
-        [...normalizedTargets].some(
-          (t) => refNorm === t || refNorm.endsWith(`/${t}`),
-        );
+        normalizedTargets.size === 0
+          ? !VERIFIER_TEST_PATH_RE.test(refNorm)
+          : [...normalizedTargets].some((t) =>
+              t.includes("/")
+                ? refNorm === t || refNorm.endsWith(`/${t}`)
+                : refNorm === t,
+            );
       inNonTargetCodeFrame = !isAuthorTarget;
     }
 
