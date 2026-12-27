@@ -596,7 +596,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       reason?: string;
       error?: string;
     }) => {
-      if (record.state === "allow" && record.gate !== "bash_approval") return;
+      if (
+        record.state === "allow" &&
+        record.gate !== "bash_approval" &&
+        record.gate !== "sandbox_runtime"
+      ) {
+        return;
+      }
       void logger
         .write({
           type: "gate_decision",

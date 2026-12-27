@@ -177,8 +177,16 @@ export function bashDescriptionForPlatform(
   return `${shellLabel}でビルド・テスト・git等のコマンドを1つ実行する（既定120秒、最大600秒、出力16000文字上限）。ファイルの読み取り・編集・検索には使わない（専用ツールを使う）。`;
 }
 
+export interface BashToolOptions {
+  /** Injectable host environment for platform/opt-in testing. Defaults to `process.env`. */
+  hostEnv?: NodeJS.ProcessEnv;
+  /** Optional warning sink when running unsandboxed via non-Linux opt-in (defaults to `console.warn`). */
+  onWarning?: (warning: string) => void;
+}
+
 export function createBashTool(
   platform: NodeJS.Platform = process.platform,
+  options: BashToolOptions = {},
 ): HarnessTool<BashInput> {
   return {
     name: "bash",
@@ -252,12 +260,16 @@ export function createBashTool(
       }
 
       // Build fail-closed OS sandbox invocation before launching any process.
-      const filteredEnv = buildChildEnv(process.env, ctx.bashEnvAllowlist);
+      const hostEnv = options.hostEnv ?? process.env;
+      const filteredEnv = buildChildEnv(hostEnv, ctx.bashEnvAllowlist);
       const sandboxSpec = buildShellSandboxInvocation({
         command: args.command,
         rootDir: ctx.rootDir,
         filteredEnv,
         networkEgress: ctx.networkEgress ?? "deny",
+        hostEnv,
+        platform,
+        warningContext: "bash",
       });
       if (!sandboxSpec.ok) {
         recordGateDecision(ctx.onGateDecision, "bash", {
@@ -272,10 +284,27 @@ export function createBashTool(
         };
       }
 
+      const unsandboxedWarning = !sandboxSpec.sandboxed
+        ? sandboxSpec.warning
+        : undefined;
+      if (unsandboxedWarning) {
+        recordGateDecision(ctx.onGateDecision, "bash", {
+          state: "allow",
+          gate: "sandbox_runtime",
+          code: "unsandboxed_non_linux_opt_in",
+          reason: unsandboxedWarning,
+        });
+        (options.onWarning ?? console.warn)(unsandboxedWarning);
+      }
+
+      const attachWarning = (output: string): string =>
+        unsandboxedWarning ? `${unsandboxedWarning}\n${output}` : output;
+
       // Execution timeout starts AFTER approval succeeds so thinking/reviewing
       // the prompt never eats into the command's own timeout_ms budget.
       return new Promise((resolve) => {
         if (ctx.abortSignal.aborted) {
+          sandboxSpec.cleanup?.();
           resolve({ ok: false, output: "ERROR: bash: aborted by stop signal" });
           return;
         }
@@ -297,12 +326,34 @@ export function createBashTool(
         let forceTimer: NodeJS.Timeout | undefined;
 
         const isWindows = process.platform === "win32";
-        const child = spawn(sandboxSpec.command, sandboxSpec.args, {
-          cwd: sandboxSpec.cwd,
-          windowsHide: true,
-          detached: !isWindows,
-          env: sandboxSpec.env,
-        });
+        let child: ChildProcess;
+        try {
+          child = spawn(sandboxSpec.command, sandboxSpec.args, {
+            cwd: sandboxSpec.cwd,
+            windowsHide: true,
+            detached: !isWindows,
+            env: sandboxSpec.env,
+          });
+        } catch (spawnErr) {
+          try {
+            sandboxSpec.cleanup?.();
+          } catch (cleanupErr) {
+            const cleanupMsg =
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : String(cleanupErr);
+            (options.onWarning ?? console.warn)(
+              `[WARNING] bash temp cleanup failed: ${cleanupMsg}`,
+            );
+          }
+          resolve({
+            ok: false,
+            output: attachWarning(
+              `ERROR: bash: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
+            ),
+          });
+          return;
+        }
 
         const finish = (result: { ok: boolean; output: string }) => {
           if (finished) return;
@@ -310,7 +361,21 @@ export function createBashTool(
           if (timer) clearTimeout(timer);
           if (forceTimer) clearTimeout(forceTimer);
           ctx.abortSignal.removeEventListener("abort", onAbort);
-          resolve(result);
+          try {
+            sandboxSpec.cleanup?.();
+          } catch (cleanupErr) {
+            const msg =
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : String(cleanupErr);
+            (options.onWarning ?? console.warn)(
+              `[WARNING] bash temp cleanup failed: ${msg}`,
+            );
+          }
+          resolve({
+            ok: result.ok,
+            output: attachWarning(result.output),
+          });
         };
 
         // Kill the tree, then let `close` resolve so the process (and its cwd
@@ -363,10 +428,10 @@ export function createBashTool(
           if (buffered.trimmed) stderrTruncated = true;
         };
 
-        child.stdout.on("data", (chunk: Buffer) => {
+        child.stdout?.on("data", (chunk: Buffer) => {
           appendStdout(stdoutDecoder.write(chunk));
         });
-        child.stderr.on("data", (chunk: Buffer) => {
+        child.stderr?.on("data", (chunk: Buffer) => {
           appendStderr(stderrDecoder.write(chunk));
         });
         child.on("error", (err) => {

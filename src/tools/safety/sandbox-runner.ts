@@ -1,8 +1,95 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { NetworkEgressMode } from "../../config/settings.js";
 import { computeProjectId, STAGING_MARKER } from "../../core/workspace-sync.js";
 import { isWithinRoot } from "./path-utils.js";
+
+/**
+ * Single explicit host-only opt-in environment variable allowing unsandboxed
+ * `bash` / `start_background_process` execution on non-Linux platforms
+ * (Windows / macOS) where Linux `bwrap` + `cgroup v2` isolation is unavailable.
+ *
+ * Security invariants:
+ * - Default OFF; requires exact value `"1"`.
+ * - Ignored completely on Linux (Linux always requires OS sandbox isolation,
+ *   staying fail-closed even if `bwrap` is missing).
+ * - Never inherited by child processes (`env-filter.ts` hard-denies `DOPPO_*`).
+ * - Never unlocks stdio MCP servers (MCP remains fail-closed on non-Linux).
+ */
+export const UNSANDBOXED_OPT_IN_ENV = "DOPPO_ALLOW_UNSANDBOXED";
+const UNSANDBOXED_TMP_PREFIX = "doppo-unsbx-";
+
+/**
+ * Returns true ONLY on non-Linux platforms when the operator explicitly set
+ * `DOPPO_ALLOW_UNSANDBOXED=1` (exact string `"1"`). Always returns `false` on
+ * Linux so Linux can never degrade to unsandboxed execution.
+ */
+export function isUnsandboxedNonLinuxOptIn(
+  hostEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === "linux") return false;
+  return hostEnv[UNSANDBOXED_OPT_IN_ENV] === "1";
+}
+
+export function formatUnsandboxedWarning(
+  platform: NodeJS.Platform,
+  context: "startup" | "bash" | "background_process",
+): string {
+  const scope =
+    context === "startup"
+      ? "起動時警告"
+      : context === "background_process"
+        ? "start_background_process 実行警告"
+        : "bash 実行警告";
+  const wslNote =
+    platform === "win32"
+      ? " Windows では OS 隔離が有効な WSL2 上での実行を推奨します。"
+      : "";
+  return `[WARNING][${scope}] OSレベル隔離（Linux bwrap + cgroup v2）なしで実行しています (platform=${platform}, ${UNSANDBOXED_OPT_IN_ENV}=1)。ファイルシステム・ネットワーク・プロセスツリーのOS強制隔離は無効です（envフィルタ・承認ゲート等のアプリ層保護のみ有効）。${wslNote}`;
+}
+
+/**
+ * Safely deletes a per-run disposable temp directory created for non-Linux
+ * unsandboxed execution. Verifies cwd is outside target and resolved path is
+ * strictly under `os.tmpdir()/doppo-unsbx-*`; throws loudly on violation.
+ */
+export function cleanupUnsandboxedTempDir(tempDir: string): void {
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(tempDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+    throw err;
+  }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new Error(
+      `Refusing to clean up non-directory or symlink unsandboxed temp path: ${tempDir}`,
+    );
+  }
+  const resolvedTarget = fs.realpathSync(tempDir);
+  const resolvedTmp = fs.realpathSync(os.tmpdir());
+  const cwd = fs.realpathSync(process.cwd());
+  if (
+    cwd === resolvedTarget ||
+    cwd.startsWith(`${resolvedTarget}${path.sep}`)
+  ) {
+    throw new Error(
+      `Refusing to clean up unsandboxed temp dir while cwd (${cwd}) is inside target (${resolvedTarget})`,
+    );
+  }
+  const expectedPrefix = path.join(resolvedTmp, UNSANDBOXED_TMP_PREFIX);
+  if (
+    !resolvedTarget.startsWith(expectedPrefix) ||
+    resolvedTarget.length <= expectedPrefix.length
+  ) {
+    throw new Error(
+      `Refusing to clean up path outside disposable prefix (${expectedPrefix}): ${resolvedTarget}`,
+    );
+  }
+  fs.rmSync(resolvedTarget, { recursive: true, force: false });
+}
 
 /**
  * Per-command OS resource limit profiles enforced via systemd user scopes
@@ -318,6 +405,14 @@ export type SandboxRuntimeResolution = SandboxRuntimeInfo | SandboxRuntimeError;
 
 export interface SandboxSpawnSpec {
   ok: true;
+  /** True when wrapped in Linux OS sandbox (`bwrap` + optional cgroup v2); false ONLY for explicit non-Linux opt-in. */
+  sandboxed: boolean;
+  /** Non-empty warning string emitted whenever `sandboxed === false`. */
+  warning?: string;
+  /** Per-run isolated temp directory created for non-Linux opt-in runs. */
+  tempDir?: string;
+  /** Idempotent cleanup callback for `tempDir` (safe no-op once cleaned). */
+  cleanup?: () => void;
   command: string;
   args: string[];
   cwd: string;
@@ -705,6 +800,41 @@ function appendEnvArgs(
   }
 }
 
+function buildUnsandboxedChildEnv(
+  filteredEnv: NodeJS.ProcessEnv,
+  tempDir: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(filteredEnv)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    // Isolate host home/temp/XDG/DBUS roots into the per-run temp dir even
+    // when running unsandboxed on non-Linux platforms, while keeping host PATH
+    // and OS runtime vars (`SYSTEMROOT`, `COMSPEC`, etc.) from `filteredEnv`.
+    if (
+      upper === "HOME" ||
+      upper === "USERPROFILE" ||
+      upper === "TMP" ||
+      upper === "TMPDIR" ||
+      upper === "TEMP" ||
+      upper.startsWith("XDG_") ||
+      upper === "DBUS_SESSION_BUS_ADDRESS"
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  out.HOME = tempDir;
+  out.USERPROFILE = tempDir;
+  out.TMPDIR = tempDir;
+  out.TMP = tempDir;
+  out.TEMP = tempDir;
+  out.XDG_CONFIG_HOME = path.join(tempDir, ".config");
+  out.XDG_CACHE_HOME = path.join(tempDir, ".cache");
+  out.XDG_DATA_HOME = path.join(tempDir, ".local", "share");
+  return out;
+}
+
 export interface ShellSandboxOptions {
   command: string;
   rootDir: string;
@@ -715,6 +845,8 @@ export interface ShellSandboxOptions {
   hostEnv?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   execPath?: string;
+  /** Context label for unsandboxed warning text (`bash` or `background_process`). */
+  warningContext?: "bash" | "background_process";
 }
 
 /**
@@ -746,7 +878,64 @@ export function buildShellSandboxInvocation(
   const execPath = options.execPath ?? process.execPath;
 
   const runtime = resolveSandboxRuntime(hostEnv, platform);
-  if (!runtime.ok) return runtime;
+  if (!runtime.ok) {
+    // Non-Linux explicit opt-in (`DOPPO_ALLOW_UNSANDBOXED=1` ONLY, never on Linux):
+    // allow direct host shell execution with isolated per-run temp dir, sanitized
+    // `filteredEnv`, and an explicit warning. Linux stays strictly fail-closed
+    // even if `bwrap` or `DOPPO_SANDBOX_BIN` is unavailable.
+    if (
+      runtime.code === "unsupported_platform" &&
+      isUnsandboxedNonLinuxOptIn(hostEnv, platform)
+    ) {
+      let realRootDir: string;
+      try {
+        realRootDir = fs.realpathSync(options.rootDir);
+        if (!fs.statSync(realRootDir).isDirectory()) {
+          return {
+            ok: false,
+            code: "workspace_invalid",
+            reason: `Workspace path is not a directory: ${options.rootDir}`,
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          code: "workspace_invalid",
+          reason: `Workspace directory is unavailable: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), UNSANDBOXED_TMP_PREFIX),
+      );
+      let cleaned = false;
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        cleanupUnsandboxedTempDir(tempDir);
+      };
+      const warning = formatUnsandboxedWarning(
+        platform,
+        options.warningContext ?? "bash",
+      );
+      const env = buildUnsandboxedChildEnv(options.filteredEnv, tempDir);
+      const isWin = platform === "win32";
+      return {
+        ok: true,
+        sandboxed: false,
+        warning,
+        tempDir,
+        cleanup,
+        command: isWin ? "powershell.exe" : "/bin/sh",
+        args: isWin
+          ? ["-NoProfile", "-NonInteractive", "-Command", options.command]
+          : ["-c", options.command],
+        cwd: realRootDir,
+        env,
+      };
+    }
+    return runtime;
+  }
 
   let realRootDir: string;
   try {
@@ -857,6 +1046,7 @@ export function buildShellSandboxInvocation(
       limits?.memorySwapMax ?? profileDefaults.memorySwapMax;
     return {
       ok: true,
+      sandboxed: true,
       command: runtime.systemdRunPath,
       args: [
         "--user",
@@ -879,6 +1069,7 @@ export function buildShellSandboxInvocation(
 
   return {
     ok: true,
+    sandboxed: true,
     command: runtime.bwrapPath,
     args: bwrapArgs,
     cwd: realRootDir,
@@ -910,7 +1101,9 @@ export function buildMcpSandboxInvocation(
   const execPath = options.execPath ?? process.execPath;
 
   const runtime = resolveSandboxRuntime(hostEnv, platform);
-  if (!runtime.ok) return runtime;
+  if (!runtime.ok) {
+    return runtime;
+  }
 
   const allowNetwork = options.networkEgress === "allow";
   const bwrapArgs: string[] = [
@@ -958,6 +1151,7 @@ export function buildMcpSandboxInvocation(
 
   return {
     ok: true,
+    sandboxed: true,
     command: runtime.bwrapPath,
     args: bwrapArgs,
     cwd: process.cwd(),

@@ -8,6 +8,11 @@ import { getDefaultWorkspaceRoot } from "../core/workspace-manager.js";
 import { createHarnessApp, type HarnessState } from "./app.js";
 import { isLoopbackHostname } from "./middleware/security.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
+import {
+  formatUnsandboxedWarning,
+  isUnsandboxedNonLinuxOptIn,
+  UNSANDBOXED_OPT_IN_ENV,
+} from "../tools/safety/sandbox-runner.js";
 
 export interface StartServerOptions {
   /** Package install dir (bundled `dist/ui` + `skills`). Defaults to resolution. */
@@ -103,6 +108,59 @@ export function formatServerUrl(hostname: string, port: number): string {
 }
 
 /**
+ * Emits and persists a startup security warning whenever non-Linux unsandboxed
+ * opt-in (`DOPPO_ALLOW_UNSANDBOXED=1`) is active, and notes on Linux that OS
+ * isolation always takes precedence over the env var.
+ */
+export function emitStartupSandboxNotice(opts: {
+  logsDir: string;
+  reporter?: ConsoleReporter;
+  hostEnv?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): { warned: boolean; message?: string; logPath?: string } {
+  const hostEnv = opts.hostEnv ?? process.env;
+  const platform = opts.platform ?? process.platform;
+
+  if (isUnsandboxedNonLinuxOptIn(hostEnv, platform)) {
+    const message = formatUnsandboxedWarning(platform, "startup");
+    if (opts.reporter?.notice) {
+      opts.reporter.notice(message);
+    } else {
+      console.warn(message);
+    }
+    const logPath = path.join(opts.logsDir, "startup-warnings.jsonl");
+    fs.mkdirSync(opts.logsDir, { recursive: true, mode: 0o700 });
+    const entry = {
+      type: "startup_warning",
+      timestamp: new Date().toISOString(),
+      code: "unsandboxed_non_linux_opt_in",
+      platform,
+      envVar: UNSANDBOXED_OPT_IN_ENV,
+      message,
+    };
+    const fd = fs.openSync(logPath, "a", 0o600);
+    try {
+      if (process.platform !== "win32") {
+        fs.fchmodSync(fd, 0o600);
+      }
+      fs.writeSync(fd, `${JSON.stringify(entry)}\n`, null, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { warned: true, message, logPath };
+  }
+
+  if (platform === "linux" && hostEnv[UNSANDBOXED_OPT_IN_ENV] === "1") {
+    const message = `[INFO] Linux 環境では OS レベル隔離（bwrap + cgroup v2）が常に優先されるため ${UNSANDBOXED_OPT_IN_ENV}=1 は無視されます。`;
+    opts.reporter?.notice?.(message);
+    return { warned: false, message };
+  }
+
+  return { warned: false };
+}
+
+/**
  * Boots the Hono harness server on localhost, wiring the console reporter for
  * real-time terminal visibility (requests, turns, tools, compaction).
  */
@@ -172,6 +230,13 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
     applyMode: state.settings.apply_mode,
     stagingPath: state.workspace.getStagingPath(),
     sourcePath: state.workspace.getSourcePath(),
+  });
+
+  // Warn loudly (terminal + logsDir/startup-warnings.jsonl) when running on
+  // non-Linux with explicit `DOPPO_ALLOW_UNSANDBOXED=1` opt-in.
+  emitStartupSandboxNotice({
+    logsDir,
+    ...(reporter !== undefined ? { reporter } : {}),
   });
 
   return new Promise<StartedServer>((resolve, reject) => {

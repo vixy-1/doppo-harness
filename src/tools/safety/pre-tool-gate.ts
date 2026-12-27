@@ -7,6 +7,7 @@ export type GateDecision =
   | {
       state: "allow";
       gate: string;
+      code?: string;
       reason?: string;
     }
   | {
@@ -82,9 +83,10 @@ export function recordGateDecision(
     state: decision.state,
     ...(decision.state !== "allow"
       ? { code: decision.code, reason: decision.reason }
-      : decision.reason !== undefined
-        ? { reason: decision.reason }
-        : {}),
+      : {
+          ...(decision.code !== undefined ? { code: decision.code } : {}),
+          ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+        }),
     ...(decision.state === "indeterminate" && decision.error !== undefined
       ? { error: decision.error }
       : {}),

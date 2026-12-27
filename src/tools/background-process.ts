@@ -24,6 +24,13 @@ interface ManagedProcess {
   running: boolean;
   exitCode: number | null;
   startedAt: number;
+  cleanup?: () => void;
+}
+
+export interface BackgroundProcessManagerOptions {
+  platform?: NodeJS.Platform;
+  hostEnv?: NodeJS.ProcessEnv;
+  onWarning?: (warning: string) => void;
 }
 
 function killTree(pid: number | undefined, child?: ChildProcess): void {
@@ -93,6 +100,15 @@ function killTree(pid: number | undefined, child?: ChildProcess): void {
 export class BackgroundProcessManager {
   private readonly procs = new Map<string, ManagedProcess>();
   private pendingStarts = 0;
+  private readonly platform: NodeJS.Platform;
+  private readonly hostEnv?: NodeJS.ProcessEnv;
+  private readonly onWarning?: (warning: string) => void;
+
+  constructor(options: BackgroundProcessManagerOptions = {}) {
+    this.platform = options.platform ?? process.platform;
+    if (options.hostEnv !== undefined) this.hostEnv = options.hostEnv;
+    if (options.onWarning !== undefined) this.onWarning = options.onWarning;
+  }
 
   countRunning(): number {
     let n = 0;
@@ -176,12 +192,16 @@ export class BackgroundProcessManager {
         }
       }
 
-      const filteredEnv = buildChildEnv(process.env, ctx.bashEnvAllowlist);
+      const hostEnv = this.hostEnv ?? process.env;
+      const filteredEnv = buildChildEnv(hostEnv, ctx.bashEnvAllowlist);
       const sandboxSpec = buildShellSandboxInvocation({
         command,
         rootDir: ctx.rootDir,
         filteredEnv,
         networkEgress: ctx.networkEgress ?? "deny",
+        hostEnv,
+        platform: this.platform,
+        warningContext: "background_process",
       });
       if (!sandboxSpec.ok) {
         recordGateDecision(ctx.onGateDecision, "start_background_process", {
@@ -196,13 +216,45 @@ export class BackgroundProcessManager {
         };
       }
 
+      const unsandboxedWarning = !sandboxSpec.sandboxed
+        ? sandboxSpec.warning
+        : undefined;
+      if (unsandboxedWarning) {
+        recordGateDecision(ctx.onGateDecision, "start_background_process", {
+          state: "allow",
+          gate: "sandbox_runtime",
+          code: "unsandboxed_non_linux_opt_in",
+          reason: unsandboxedWarning,
+        });
+        (this.onWarning ?? console.warn)(unsandboxedWarning);
+      }
+
       const isWindows = process.platform === "win32";
-      const child = spawn(sandboxSpec.command, sandboxSpec.args, {
-        cwd: sandboxSpec.cwd,
-        windowsHide: true,
-        detached: !isWindows,
-        env: sandboxSpec.env,
-      });
+      let child: ChildProcess;
+      try {
+        child = spawn(sandboxSpec.command, sandboxSpec.args, {
+          cwd: sandboxSpec.cwd,
+          windowsHide: true,
+          detached: !isWindows,
+          env: sandboxSpec.env,
+        });
+      } catch (spawnErr) {
+        try {
+          sandboxSpec.cleanup?.();
+        } catch (cleanupErr) {
+          const cleanupMsg =
+            cleanupErr instanceof Error
+              ? cleanupErr.message
+              : String(cleanupErr);
+          (this.onWarning ?? console.warn)(
+            `[WARNING] background process temp cleanup failed: ${cleanupMsg}`,
+          );
+        }
+        return {
+          ok: false,
+          error: `ERROR: background process: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
+        };
+      }
 
       const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
       const entry: ManagedProcess = {
@@ -214,6 +266,7 @@ export class BackgroundProcessManager {
         running: true,
         exitCode: null,
         startedAt: Date.now(),
+        ...(sandboxSpec.cleanup ? { cleanup: sandboxSpec.cleanup } : {}),
       };
       this.procs.set(id, entry);
       releaseSlot();
@@ -226,6 +279,17 @@ export class BackgroundProcessManager {
         entry.output =
           next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next;
       };
+      const safeCleanup = () => {
+        try {
+          entry.cleanup?.();
+        } catch (cleanupErr) {
+          const msg =
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          (this.onWarning ?? console.warn)(
+            `[WARNING] background process temp cleanup failed: ${msg}`,
+          );
+        }
+      };
       child.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
       child.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
       let spawnError: string | null = null;
@@ -233,12 +297,14 @@ export class BackgroundProcessManager {
         spawnError = err.message;
         appendText(`\n[process error: ${err.message}]`);
         entry.running = false;
+        safeCleanup();
       });
       child.on("close", (code) => {
         appendText(stdoutDecoder.end());
         appendText(stderrDecoder.end());
         entry.running = false;
         entry.exitCode = code;
+        safeCleanup();
       });
 
       // Wait briefly so fast failures or startup banners (e.g. listening URL) appear immediately.
@@ -281,13 +347,17 @@ export class BackgroundProcessManager {
         return { ok: false, error: `ERROR: background process: ${spawnError}` };
       }
 
+      const baseInitial =
+        capOutput(entry.output.trim(), 4000).text || "(no output yet)";
       return {
         ok: true,
         processId: id,
         pid: entry.pid,
         running: entry.running,
         exitCode: entry.exitCode,
-        initialOutput: capOutput(entry.output.trim(), 4000).text || "(no output yet)",
+        initialOutput: unsandboxedWarning
+          ? `${unsandboxedWarning}\n${baseInitial}`
+          : baseInitial,
       };
     } finally {
       releaseSlot();
@@ -318,6 +388,15 @@ export class BackgroundProcessManager {
     if (entry.running) {
       killTree(entry.pid, entry.child);
       entry.running = false;
+    }
+    try {
+      entry.cleanup?.();
+    } catch (cleanupErr) {
+      const msg =
+        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      (this.onWarning ?? console.warn)(
+        `[WARNING] background process temp cleanup failed: ${msg}`,
+      );
     }
     return {
       ok: true,
