@@ -113,6 +113,29 @@ export type LogEntry = { subagentId?: string } & (
       error?: string;
     }
   | {
+      type: "verification_freeze";
+      timestamp: string;
+      turn?: number;
+      action:
+        | "freeze"
+        | "unfreeze"
+        | "refreeze"
+        | "unfreeze_denied"
+        | "tamper_rejected"
+        | "pass_recorded"
+        | "pass_invalidated"
+        | "completion_blocked"
+        | "goal_contract_locked"
+        | "goal_contract_tamper_rejected";
+      actor: "harness" | "model";
+      revision?: number;
+      specHash?: string;
+      command?: string;
+      targets?: string[];
+      reason?: string;
+      detail?: string;
+    }
+  | {
       type: "session_end";
       timestamp: string;
       reason:

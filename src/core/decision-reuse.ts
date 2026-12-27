@@ -51,7 +51,10 @@ export type DecisionReuseRejectReason =
   | "command_dangerous"
   | "approval_required"
   | "gate_indeterminate"
-  | "circuit_breaker_tripped";
+  | "circuit_breaker_tripped"
+  | "frozen_spec_mismatch"
+  | "verification_unfrozen"
+  | "verifier_asset_modified";
 
 export type GuardedDecisionReuseEvaluation =
   | {
@@ -798,6 +801,64 @@ export async function evaluateEditVerifyReuse(
     targetPath: primaryTargetPath,
     verifiedSha256: primaryVerifiedSha256,
   };
+}
+
+/**
+ * Extracts workspace-relative paths of regular, non-symlink verifier script/config
+ * assets referenced by a verification command (e.g. `node test.mjs` -> `test.mjs`,
+ * `npm test` -> `package.json`, `npx vitest run tests/a.test.ts` -> `tests/a.test.ts`)
+ * so they can be integrity-hashed when a verification spec is frozen.
+ */
+export async function extractVerifierAssetPaths(
+  command: string,
+  rootDir: string,
+): Promise<string[]> {
+  const trimmed = command.trim();
+  if (!trimmed || FORBIDDEN_SHELL_METACHARS.test(trimmed)) return [];
+  const tokens = tokenizeStrict(trimmed);
+  if (!tokens || tokens.length === 0) return [];
+
+  const bin = normalizeBinaryName(tokens[0]!);
+  if (!bin) return [];
+
+  const candidates = new Set<string>();
+  if (PACKAGE_MANAGERS.has(bin)) {
+    candidates.add("package.json");
+  }
+
+  for (const tok of tokens.slice(1)) {
+    if (tok.startsWith("-")) continue;
+    if (tok === "." || tok === "./...") continue;
+    if (isRelativePathLikeToken(tok)) {
+      candidates.add(tok);
+    }
+  }
+
+  const verified: string[] = [];
+  const realRoot = path.resolve(rootDir);
+  for (const candidate of candidates) {
+    if (validatePathTokenInsideWorkspace(candidate, rootDir) !== null) {
+      continue;
+    }
+    let resolved: string;
+    try {
+      resolved = resolveSafePath(rootDir, candidate);
+    } catch {
+      continue;
+    }
+    try {
+      const stat = await fs.lstat(resolved);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      const rel = path.relative(realRoot, resolved).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        verified.push(rel);
+      }
+    } catch {
+      // Non-existent path token (e.g. a vitest filter pattern) is not a disk asset.
+      continue;
+    }
+  }
+  return [...new Set(verified)].sort();
 }
 
 export function formatReusedVerificationBlock(
