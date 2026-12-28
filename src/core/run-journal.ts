@@ -18,6 +18,8 @@ export type RunJournalEvent =
       seq: number;
       ts: string;
       turn: number;
+      epoch?: number;
+      approvalTokenDigest?: string;
       callId: string;
       toolName: string;
       argsSummary: string;
@@ -29,11 +31,49 @@ export type RunJournalEvent =
       seq: number;
       ts: string;
       turn: number;
+      epoch?: number;
       callId: string;
       toolName: string;
       ok: boolean;
       outputSummary: string;
       durationMs: number;
+    }
+  | {
+      type: "epoch_advanced";
+      seq: number;
+      ts: string;
+      epoch: number;
+      turn: number;
+      reason: string;
+    }
+  | {
+      type: "approval_token_issued";
+      seq: number;
+      ts: string;
+      epoch: number;
+      turn: number;
+      callId: string;
+      toolName: string;
+      tokenDigest: string;
+      argsHash: string;
+    }
+  | {
+      type: "approval_token_consumed";
+      seq: number;
+      ts: string;
+      epoch: number;
+      turn: number;
+      callId: string;
+      toolName: string;
+      tokenDigest: string;
+    }
+  | {
+      type: "approval_token_revoked";
+      seq: number;
+      ts: string;
+      epoch: number;
+      reason: string;
+      tokenDigests: string[];
     }
   | {
       type: "file_mutated";
@@ -107,6 +147,8 @@ export interface RunJournalSnapshot {
     command: string;
     targetHashes: Record<string, string>;
   };
+  readonly currentEpoch?: number;
+  readonly activeTokenDigests?: string[];
 }
 
 export interface ParsedJournalResult {
@@ -146,6 +188,14 @@ export interface JournalRecoveryReport {
   readonly verificationStatus: "none" | "valid" | "invalidated";
   readonly staleVerificationPaths: string[];
   readonly frozenCommand: string | null;
+  /** Highest epoch observed in the journal (0 if legacy journal had no epoch events). */
+  readonly highestEpoch: number;
+  /** Strict next safe epoch (`highestEpoch + 1`) so recovered turns never overlap pre-crash epochs. */
+  readonly nextSafeEpoch: number;
+  /** Unconsumed approval token digests open at crash time — permanently revoked on recovery. */
+  readonly revokedOnRecoveryTokenDigests: string[];
+  /** Previously consumed approval token digests — permanently non-reusable on recovery. */
+  readonly consumedTokenDigests: string[];
   /**
    * - `clean_completed`: run finished cleanly.
    * - `ready_to_resume`: interrupted cleanly between tools, workspace matches journal.
@@ -167,6 +217,10 @@ const VALID_EVENT_TYPES = new Set<string>([
   "verification_frozen",
   "verification_passed",
   "run_completed",
+  "epoch_advanced",
+  "approval_token_issued",
+  "approval_token_consumed",
+  "approval_token_revoked",
 ]);
 
 /** Computes SHA-256 hex for a workspace file, or `"MISSING"` if absent (fail-closed on unreadable/symlink). */
@@ -311,6 +365,8 @@ export class RunJournal {
   private readonly mutatedFileHashes: Record<string, string> = {};
   private frozenSpec: RunJournalSnapshot["frozenSpec"];
   private lastVerificationPass: RunJournalSnapshot["lastVerificationPass"];
+  private currentEpoch = 0;
+  private readonly activeTokenDigests = new Set<string>();
 
   constructor(params: {
     journalDir: string;
@@ -352,8 +408,97 @@ export class RunJournal {
       ...(this.lastVerificationPass !== undefined
         ? { lastVerificationPass: this.lastVerificationPass }
         : {}),
+      ...(this.currentEpoch > 0 ? { currentEpoch: this.currentEpoch } : {}),
+      ...(this.activeTokenDigests.size > 0
+        ? { activeTokenDigests: [...this.activeTokenDigests].sort() }
+        : {}),
     };
     writeJsonAtomicFsync(this.snapshotPath, snap);
+  }
+
+  recordEpochAdvanced(params: {
+    epoch: number;
+    turn: number;
+    reason: string;
+  }): void {
+    this.currentEpoch = Math.max(this.currentEpoch, params.epoch);
+    this.seq += 1;
+    this.appendEvent({
+      type: "epoch_advanced",
+      seq: this.seq,
+      ts: new Date().toISOString(),
+      epoch: params.epoch,
+      turn: params.turn,
+      reason: params.reason,
+    });
+    this.writeSnapshot();
+  }
+
+  recordApprovalTokenIssued(params: {
+    epoch: number;
+    turn: number;
+    callId: string;
+    toolName: string;
+    tokenDigest: string;
+    argsHash: string;
+  }): void {
+    this.currentEpoch = Math.max(this.currentEpoch, params.epoch);
+    this.activeTokenDigests.add(params.tokenDigest);
+    this.seq += 1;
+    this.appendEvent({
+      type: "approval_token_issued",
+      seq: this.seq,
+      ts: new Date().toISOString(),
+      epoch: params.epoch,
+      turn: params.turn,
+      callId: params.callId,
+      toolName: params.toolName,
+      tokenDigest: params.tokenDigest,
+      argsHash: params.argsHash,
+    });
+    this.writeSnapshot();
+  }
+
+  recordApprovalTokenConsumed(params: {
+    epoch: number;
+    turn: number;
+    callId: string;
+    toolName: string;
+    tokenDigest: string;
+  }): void {
+    this.activeTokenDigests.delete(params.tokenDigest);
+    this.seq += 1;
+    this.appendEvent({
+      type: "approval_token_consumed",
+      seq: this.seq,
+      ts: new Date().toISOString(),
+      epoch: params.epoch,
+      turn: params.turn,
+      callId: params.callId,
+      toolName: params.toolName,
+      tokenDigest: params.tokenDigest,
+    });
+    this.writeSnapshot();
+  }
+
+  recordApprovalTokenRevoked(params: {
+    epoch: number;
+    reason: string;
+    tokenDigests: string[];
+  }): void {
+    for (const d of params.tokenDigests) {
+      this.activeTokenDigests.delete(d);
+    }
+    this.seq += 1;
+    this.appendEvent({
+      type: "approval_token_revoked",
+      seq: this.seq,
+      ts: new Date().toISOString(),
+      epoch: params.epoch,
+      reason: params.reason,
+      tokenDigests: [...params.tokenDigests],
+    });
+    this.writeSnapshot();
   }
 
   recordRunStarted(rootDir: string): void {
@@ -376,6 +521,8 @@ export class RunJournal {
    */
   recordToolIntent(params: {
     turn: number;
+    epoch?: number;
+    approvalTokenDigest?: string;
     callId: string;
     toolName: string;
     argsSummary: string;
@@ -400,6 +547,10 @@ export class RunJournal {
       seq: this.seq,
       ts: new Date().toISOString(),
       turn: params.turn,
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+      ...(params.approvalTokenDigest !== undefined
+        ? { approvalTokenDigest: params.approvalTokenDigest }
+        : {}),
       callId: params.callId,
       toolName: params.toolName,
       argsSummary,
@@ -423,6 +574,7 @@ export class RunJournal {
    */
   recordToolResult(params: {
     turn: number;
+    epoch?: number;
     callId: string;
     toolName: string;
     ok: boolean;
@@ -458,6 +610,7 @@ export class RunJournal {
       seq: this.seq,
       ts: new Date().toISOString(),
       turn: params.turn,
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
       callId: params.callId,
       toolName: params.toolName,
       ok: params.ok,
@@ -630,6 +783,10 @@ export function inspectRunJournalForRecovery(
   >();
   const expectedFileHashes = new Map<string, string>();
   let frozenCommand: string | null = null;
+  let highestEpoch = 0;
+  const openTokenDigests = new Set<string>();
+  const consumedTokenDigests = new Set<string>();
+  const explicitlyRevokedTokenDigests = new Set<string>();
   let lastPass:
     | {
         revision: number;
@@ -644,7 +801,29 @@ export function inspectRunJournalForRecovery(
       case "run_started":
         runId = ev.runId;
         break;
+      case "epoch_advanced":
+        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        break;
+      case "approval_token_issued":
+        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        openTokenDigests.add(ev.tokenDigest);
+        break;
+      case "approval_token_consumed":
+        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        openTokenDigests.delete(ev.tokenDigest);
+        consumedTokenDigests.add(ev.tokenDigest);
+        break;
+      case "approval_token_revoked":
+        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        for (const d of ev.tokenDigests) {
+          openTokenDigests.delete(d);
+          explicitlyRevokedTokenDigests.add(d);
+        }
+        break;
       case "tool_intent":
+        if (ev.epoch !== undefined) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         openIntents.set(ev.callId, {
           callId: ev.callId,
           turn: ev.turn,
@@ -655,6 +834,9 @@ export function inspectRunJournalForRecovery(
         });
         break;
       case "tool_result":
+        if (ev.epoch !== undefined) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         openIntents.delete(ev.callId);
         lastConfirmedTool = {
           callId: ev.callId,
@@ -744,6 +926,12 @@ export function inspectRunJournalForRecovery(
     reconciliation = "ready_to_resume";
   }
 
+  // Every pre-crash unconsumed or previously revoked approval token is
+  // permanently invalidated on recovery so stale approvals never revive.
+  const revokedOnRecoveryTokenDigests = [
+    ...new Set([...openTokenDigests, ...explicitlyRevokedTokenDigests]),
+  ].sort();
+
   return {
     runId,
     completed,
@@ -755,6 +943,10 @@ export function inspectRunJournalForRecovery(
     verificationStatus,
     staleVerificationPaths,
     frozenCommand,
+    highestEpoch,
+    nextSafeEpoch: highestEpoch + 1,
+    revokedOnRecoveryTokenDigests,
+    consumedTokenDigests: [...consumedTokenDigests].sort(),
     reconciliation,
     haltReasons,
   };

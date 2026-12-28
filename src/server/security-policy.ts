@@ -330,6 +330,7 @@ export interface PendingApprovalRecord {
   readonly id: string;
   readonly threadId: string;
   readonly ownerPrincipalId: string | null;
+  readonly epoch?: number;
   readonly command: string;
   readonly rootDir: string;
   readonly commandHash: string;
@@ -363,6 +364,7 @@ export class ApprovalBindingStore {
     id: string;
     threadId: string;
     ownerPrincipalId: string | null;
+    epoch?: number;
     command: string;
     rootDir: string;
     timeoutMs: number;
@@ -378,6 +380,7 @@ export class ApprovalBindingStore {
       id: params.id,
       threadId: params.threadId,
       ownerPrincipalId: params.ownerPrincipalId,
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
       command: params.command,
       rootDir: params.rootDir,
       commandHash,
@@ -393,9 +396,10 @@ export class ApprovalBindingStore {
    * Settles a pending approval from an HTTP caller, enforcing:
    * 1. Not already settled / expired (409) or unknown (404)
    * 2. Calling principal matches the session that started the run (403)
-   * 3. Fail-closed binding: approving (`approved === true`) REQUIRES a valid
+   * 3. Optional epoch fence matches when both sides carry an epoch (409)
+   * 4. Fail-closed binding: approving (`approved === true`) REQUIRES a valid
    *    64-char hex `expectedCommandHash` (400 if missing/malformed, 409 on mismatch)
-   * 4. Optional `expectedCommand` must match verbatim when supplied (409)
+   * 5. Optional `expectedCommand` must match verbatim when supplied (409)
    */
   settleFromCaller(params: {
     id: string;
@@ -403,6 +407,7 @@ export class ApprovalBindingStore {
     decision: BashApprovalDecision;
     expectedCommandHash?: string;
     expectedCommand?: string;
+    expectedEpoch?: number;
   }): ApprovalSettleOutcome {
     const entry = this.pending.get(params.id);
     if (!entry) {
@@ -417,6 +422,18 @@ export class ApprovalBindingStore {
         ok: false,
         status: 404,
         error: "該当する承認リクエストが見つかりません",
+      };
+    }
+
+    if (
+      params.expectedEpoch !== undefined &&
+      entry.epoch !== undefined &&
+      entry.epoch !== params.expectedEpoch
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: "この承認リクエストは古いエポックのため失効しています",
       };
     }
 
@@ -509,6 +526,18 @@ export class ApprovalBindingStore {
   cancelForThread(threadId: string, reason: string): void {
     for (const [id, entry] of Array.from(this.pending.entries())) {
       if (entry.threadId === threadId) {
+        this.settleInternal(id, { approved: false, reason });
+      }
+    }
+  }
+
+  cancelBeforeEpoch(threadId: string, minEpoch: number, reason: string): void {
+    for (const [id, entry] of Array.from(this.pending.entries())) {
+      if (
+        entry.threadId === threadId &&
+        entry.epoch !== undefined &&
+        entry.epoch < minEpoch
+      ) {
         this.settleInternal(id, { approved: false, reason });
       }
     }

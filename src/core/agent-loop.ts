@@ -84,6 +84,10 @@ import {
 } from "./verification-freeze.js";
 import { capturePreEditSnapshots } from "./contract-witness.js";
 import {
+  AsyncSafetyController,
+  verifyToolCallResultHistory,
+} from "./async-safety.js";
+import {
   adaptRegistryForModel,
   applyEditFormatToProfile,
   filterRegistryForEditFormat,
@@ -153,6 +157,12 @@ export interface RunAgentLoopParams {
   maxVerificationRetries?: number;
   /** Optional append-only durable run journal for crash recovery. */
   runJournal?: RunJournal;
+  /** Optional starting epoch (e.g. `report.nextSafeEpoch` after crash recovery). */
+  initialEpoch?: number;
+  /** Optional pre-crash approval token digests permanently blacklisted on recovery. */
+  revokedApprovalTokenDigests?: readonly string[];
+  /** Optional externally owned AsyncSafetyController (for deterministic tests/orchestration). */
+  asyncSafety?: AsyncSafetyController;
   /**
    * Explicitly opt into appending the model-specific static prompt directive to
    * the system prompt. Left `undefined` by default so the system prefix stays
@@ -562,8 +572,26 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const dedup = new ToolCallDeduplicator({ rootDir });
   const backgroundProcesses = new BackgroundProcessManager();
   let unregisterBackgroundManager: (() => void) | void = undefined;
+  const ownsAsyncSafety = params.asyncSafety === undefined;
+  const asyncSafety =
+    params.asyncSafety ??
+    new AsyncSafetyController({
+      abortSignal,
+      ...(params.runJournal !== undefined ? { journal: params.runJournal } : {}),
+      ...(params.initialEpoch !== undefined
+        ? { initialEpoch: params.initialEpoch }
+        : {}),
+      ...(params.revokedApprovalTokenDigests !== undefined
+        ? { revokedTokenDigests: params.revokedApprovalTokenDigests }
+        : {}),
+    });
 
   let gateTurn = 0;
+  let activeTurnEpoch = asyncSafety.getEpoch();
+  const guardedBashApproval =
+    requestBashApproval !== undefined
+      ? asyncSafety.wrapApprovalHandler(() => activeTurnEpoch, requestBashApproval)
+      : undefined;
   const toolCtx = {
     rootDir,
     session,
@@ -584,7 +612,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     get networkEgress(): Settings["network_egress"] {
       return settings.network_egress;
     },
-    ...(requestBashApproval !== undefined ? { requestBashApproval } : {}),
+    ...(guardedBashApproval !== undefined
+      ? { requestBashApproval: guardedBashApproval }
+      : {}),
     extraDirs: session.extraDirs,
     ...(doppoHome !== undefined ? { doppoHome } : {}),
     backgroundProcesses,
@@ -996,6 +1026,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
       totalTurns = turn;
       gateTurn = turn;
+      const turnEpoch = asyncSafety.beginTurn(turn);
+      activeTurnEpoch = turnEpoch;
       session.setTurnStatus(turn, maxSteps);
       reporter?.turnStart?.(turn, maxSteps);
       emit({
@@ -1202,6 +1234,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
 
       applySteerMessages();
+      const historyCheck = verifyToolCallResultHistory(session.messages);
+      if (!historyCheck.ok) {
+        endReason = "error";
+        endError = historyCheck.summary;
+        emit({ type: "error", text: historyCheck.summary });
+        reporter?.error?.(historyCheck.summary);
+        break;
+      }
       const prompt = contextManager.buildPrompt(fixedSystem, session);
       const isForcedFinalWrapUp =
         turn === maxSteps && Boolean(params.finalTurnWrapUpPrompt);
@@ -1248,7 +1288,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           maxTokens: effectiveMaxTokens,
           abortSignal,
         },
-        (delta) => {
+        asyncSafety.guardCallback(turnEpoch, (delta: string) => {
           if (dedupeTarget !== null && emittedText.length === 0) {
             // Right after an empty-turn retry, hold deltas ONLY while the
             // streamed output is still a prefix (or trailing-whitespace
@@ -1268,41 +1308,44 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             return;
           }
           emitVisibleDelta(delta);
-        },
-        (reasoningDelta, providerMetadata) => {
-          turnReasoningMetadata = mergeProviderMetadata(
-            turnReasoningMetadata,
-            providerMetadata,
-          );
-          if (reasoningDelta.length === 0) return;
-          // Accumulate this turn's reasoning up to MAX_SIGNED_REASONING_CHARS;
-          // unsigned turns are capped to MAX_STORED_REASONING_CHARS on finalize
-          // while signed turns drop the pair if ever truncated so a partial
-          // thinking text is never replayed with an invalid signature.
-          if (turnReasoning.length + reasoningDelta.length <= MAX_SIGNED_REASONING_CHARS) {
-            turnReasoning += reasoningDelta;
-          } else {
-            turnReasoningTruncated = true;
-            if (turnReasoning.length < MAX_SIGNED_REASONING_CHARS) {
-              turnReasoning = (turnReasoning + reasoningDelta).slice(
-                0,
-                MAX_SIGNED_REASONING_CHARS,
-              );
+        }),
+        asyncSafety.guardCallback(
+          turnEpoch,
+          (reasoningDelta: string, providerMetadata?: Record<string, unknown>) => {
+            turnReasoningMetadata = mergeProviderMetadata(
+              turnReasoningMetadata,
+              providerMetadata,
+            );
+            if (reasoningDelta.length === 0) return;
+            // Accumulate this turn's reasoning up to MAX_SIGNED_REASONING_CHARS;
+            // unsigned turns are capped to MAX_STORED_REASONING_CHARS on finalize
+            // while signed turns drop the pair if ever truncated so a partial
+            // thinking text is never replayed with an invalid signature.
+            if (turnReasoning.length + reasoningDelta.length <= MAX_SIGNED_REASONING_CHARS) {
+              turnReasoning += reasoningDelta;
+            } else {
+              turnReasoningTruncated = true;
+              if (turnReasoning.length < MAX_SIGNED_REASONING_CHARS) {
+                turnReasoning = (turnReasoning + reasoningDelta).slice(
+                  0,
+                  MAX_SIGNED_REASONING_CHARS,
+                );
+              }
             }
-          }
-          // Reasoning is part of the "thinking" phase. Once visible text has
-          // ended that phase, emitting another "thinking" status would leave the
-          // UI stuck (no thinking-end follows), so ignore late reasoning deltas.
-          if (!thinkingActive) return;
-          emit({ type: "status", status: "thinking", reasoningDelta });
-        },
+            // Reasoning is part of the "thinking" phase. Once visible text has
+            // ended that phase, emitting another "thinking" status would leave the
+            // UI stuck (no thinking-end follows), so ignore late reasoning deltas.
+            if (!thinkingActive) return;
+            emit({ type: "status", status: "thinking", reasoningDelta });
+          },
+        ),
       );
 
       // The model request finished (streamed text, tools-only, or reasoning
       // only): close the thinking phase even if no text delta ended it.
       endThinking();
 
-      if (abortSignal.aborted) {
+      if (abortSignal.aborted || !asyncSafety.isEpochActive(turnEpoch)) {
         endReason = "stopped";
         emit({ type: "notice", text: "停止しました" });
         break;
@@ -1841,6 +1884,27 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       ): Promise<ToolOutcome> => {
         const toolStart = Date.now();
         const dup = dedup.findDuplicate(call.name, parsedArgs, turn);
+        let consumedTokenDigest: string | undefined;
+        if (!dup.duplicate) {
+          const auth = asyncSafety.authorizeToolLaunch({
+            turn,
+            epoch: turnEpoch,
+            callId: call.id,
+            toolName: call.name,
+            parsedArgs,
+          });
+          if (!auth.ok) {
+            return {
+              call,
+              parsedArgs,
+              ok: false,
+              output: `ERROR: [async_safety:${auth.code}] ${auth.detail}`,
+              durationMs: Date.now() - toolStart,
+              deduplicated: false,
+            };
+          }
+          consumedTokenDigest = auth.tokenDigest;
+        }
         const targetPaths = !dup.duplicate
           ? extractCheckpointTargetPaths(call.name, parsedArgs)
           : [];
@@ -1857,6 +1921,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           !dup.duplicate && params.runJournal
             ? params.runJournal.recordToolIntent({
                 turn,
+                epoch: turnEpoch,
+                ...(consumedTokenDigest !== undefined
+                  ? { approvalTokenDigest: consumedTokenDigest }
+                  : {}),
                 callId: call.id,
                 toolName: call.name,
                 argsSummary: argsSummary(call.arguments),
@@ -1895,6 +1963,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         if (!dup.duplicate && params.runJournal) {
           params.runJournal.recordToolResult({
             turn,
+            epoch: turnEpoch,
             callId: call.id,
             toolName: call.name,
             ok: effectiveOk,
@@ -2084,7 +2153,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
       // Aborts the whole iteration: one abort breaks the entire call batch.
       const checkAbort = (): boolean => {
-        if (!abortSignal.aborted) return false;
+        if (!abortSignal.aborted && asyncSafety.isEpochActive(turnEpoch)) {
+          return false;
+        }
         endReason = "stopped";
         emit({ type: "notice", text: "停止しました" });
         trippedBreaker = true;
@@ -2328,11 +2399,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             reporter?.toolStart?.("bash", reuseEval.spec.command);
 
             const verifyStart = Date.now();
-            const bashRaw = await effectiveRegistry.execute(
-              "bash",
-              bashArgs,
-              toolCtx,
-            );
+            const verifyAuth = asyncSafety.authorizeToolLaunch({
+              turn,
+              epoch: turnEpoch,
+              callId: verifyCallId,
+              toolName: "bash",
+              parsedArgs: bashArgs,
+            });
+            const bashRaw = verifyAuth.ok
+              ? await effectiveRegistry.execute("bash", bashArgs, toolCtx)
+              : {
+                  ok: false,
+                  output: `ERROR: [async_safety:${verifyAuth.code}] ${verifyAuth.detail}`,
+                };
             const verifyDurationMs = Date.now() - verifyStart;
             dedup.recordMutation("bash", bashArgs, turn);
             const verifyRec =
@@ -2551,6 +2630,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     // servers / watchers never outlive the turn.
     backgroundProcesses.stopAll();
     unregisterBackgroundManager?.();
+    if (ownsAsyncSafety) {
+      asyncSafety.dispose();
+    }
 
     // Integrity guard: never leave a trailing assistant(tool_calls) without its
     // results (abort, circuit-breaker trip, or unexpected exception). Closing the
