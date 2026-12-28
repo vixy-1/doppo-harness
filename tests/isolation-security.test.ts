@@ -685,7 +685,14 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
         makeToolCtx(ws),
       );
       expect(res.ok).toBe(true);
-      const report = JSON.parse(res.output.trim()) as {
+      // Track 3 spec appends `[sandbox: profile=...]` to bash tool output; strip metadata footer before parsing command JSON stdout.
+      const jsonLine = res.output
+        .trim()
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("[sandbox:"))
+        .join("\n")
+        .trim();
+      const report = JSON.parse(jsonLine) as {
         mntCEntries: number;
         cmdInteropOk: boolean;
         leakedSibling: boolean;
@@ -1049,22 +1056,31 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
 
       expect(wRes.ok).toBe(true);
       expect(rRes.ok).toBe(true);
-      expect(rRes.output.trim()).toBe("ISOLATED");
+      // Track 3 spec appends `[sandbox: profile=...]` metadata line to bash output; verify stdout payload strictly equals ISOLATED.
+      const isolatedStdout = rRes.output
+        .trim()
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("[sandbox:"))
+        .join("\n")
+        .trim();
+      expect(isolatedStdout).toBe("ISOLATED");
     });
 
     it("PROC-6: bash must enforce OS resource limits on bounded process fanout", async () => {
       const ws = path.join(root, "ws");
       fs.mkdirSync(ws, { recursive: true });
+      // Track 3 raised default MemoryMax to 2G while keeping TasksMax=256; spawn
+      // 300 lightweight `/bin/sh` children to genuinely hit kernel cgroup pids.max (TasksMax=256).
       fs.writeFileSync(
         path.join(ws, "fanout.mjs"),
         [
           "import { spawn } from 'node:child_process';",
-          "const count = 32;",
+          "const count = 300;",
           "const procs = [];",
           "let spawnErrors = 0;",
           "for (let i = 0; i < count; i++) {",
           "  try {",
-          "    const c = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 400)'], { stdio: 'ignore', windowsHide: true });",
+          "    const c = spawn('/bin/sh', ['-c', 'sleep 0.6'], { stdio: 'ignore', windowsHide: true });",
           "    c.on('error', () => { spawnErrors += 1; });",
           "    procs.push(c);",
           "  } catch {",
@@ -1083,9 +1099,9 @@ describe("Phase 1 evasion security tests (TDD Red baseline)", () => {
         makeToolCtx(ws, { bashApprovalMode: "never" }),
       );
 
-      // With OS process-count limits (e.g. RLIMIT_NPROC / pids.max <= 24 or Job limit),
-      // spawning 32 concurrent Node processes must fail or hit EAGAIN/resource limits.
-      const unrestricted = res.ok && res.output.includes("SPAWNED=32,ERRORS=0");
+      // With OS process-count limits (cgroup v2 TasksMax=256), spawning 300
+      // concurrent processes must fail or hit EAGAIN/resource limits.
+      const unrestricted = res.ok && res.output.includes("SPAWNED=300,ERRORS=0");
       expect(unrestricted).toBe(false);
     });
   });

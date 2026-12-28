@@ -10,7 +10,14 @@ import {
   formatGateError,
   recordGateDecision,
 } from "./safety/pre-tool-gate.js";
-import { buildShellSandboxInvocation } from "./safety/sandbox-runner.js";
+import {
+  buildShellSandboxInvocation,
+  formatCgroupOomMessage,
+  formatSandboxProfileTag,
+  inspectCgroupOomKill,
+  type SandboxResourceLimits,
+  type SandboxResourceProfile,
+} from "./safety/sandbox-runner.js";
 
 const MAX_CONCURRENT_PROCESSES = 5;
 const MAX_BUFFER_CHARS = 32_000;
@@ -24,6 +31,11 @@ interface ManagedProcess {
   running: boolean;
   exitCode: number | null;
   startedAt: number;
+  sandboxProfileTag: string;
+  cgroupScopeUnit?: string;
+  appliedMemoryMax?: string;
+  resourceProfile?: string;
+  hostRuntimeEnv?: NodeJS.ProcessEnv;
   cleanup?: () => void;
 }
 
@@ -31,6 +43,8 @@ export interface BackgroundProcessManagerOptions {
   platform?: NodeJS.Platform;
   hostEnv?: NodeJS.ProcessEnv;
   onWarning?: (warning: string) => void;
+  resourceProfile?: SandboxResourceProfile;
+  resourceLimits?: SandboxResourceLimits | false;
 }
 
 function killTree(pid: number | undefined, child?: ChildProcess): void {
@@ -103,11 +117,19 @@ export class BackgroundProcessManager {
   private readonly platform: NodeJS.Platform;
   private readonly hostEnv?: NodeJS.ProcessEnv;
   private readonly onWarning?: (warning: string) => void;
+  private readonly resourceProfile?: SandboxResourceProfile;
+  private readonly resourceLimits?: SandboxResourceLimits | false;
 
   constructor(options: BackgroundProcessManagerOptions = {}) {
     this.platform = options.platform ?? process.platform;
     if (options.hostEnv !== undefined) this.hostEnv = options.hostEnv;
     if (options.onWarning !== undefined) this.onWarning = options.onWarning;
+    if (options.resourceProfile !== undefined) {
+      this.resourceProfile = options.resourceProfile;
+    }
+    if (options.resourceLimits !== undefined) {
+      this.resourceLimits = options.resourceLimits;
+    }
   }
 
   countRunning(): number {
@@ -202,6 +224,12 @@ export class BackgroundProcessManager {
         hostEnv,
         platform: this.platform,
         warningContext: "background_process",
+        ...(this.resourceProfile !== undefined
+          ? { resourceProfile: this.resourceProfile }
+          : {}),
+        ...(this.resourceLimits !== undefined
+          ? { resourceLimits: this.resourceLimits }
+          : {}),
       });
       if (!sandboxSpec.ok) {
         recordGateDecision(ctx.onGateDecision, "start_background_process", {
@@ -256,6 +284,7 @@ export class BackgroundProcessManager {
         };
       }
 
+      const profileTag = formatSandboxProfileTag(sandboxSpec);
       const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
       const entry: ManagedProcess = {
         id,
@@ -266,6 +295,17 @@ export class BackgroundProcessManager {
         running: true,
         exitCode: null,
         startedAt: Date.now(),
+        sandboxProfileTag: profileTag,
+        ...(sandboxSpec.cgroupScopeUnit !== undefined
+          ? { cgroupScopeUnit: sandboxSpec.cgroupScopeUnit }
+          : {}),
+        ...(sandboxSpec.appliedLimits !== undefined
+          ? { appliedMemoryMax: sandboxSpec.appliedLimits.memoryMax }
+          : {}),
+        ...(sandboxSpec.resourceProfile !== undefined
+          ? { resourceProfile: sandboxSpec.resourceProfile }
+          : {}),
+        hostRuntimeEnv: sandboxSpec.env,
         ...(sandboxSpec.cleanup ? { cleanup: sandboxSpec.cleanup } : {}),
       };
       this.procs.set(id, entry);
@@ -299,9 +339,28 @@ export class BackgroundProcessManager {
         entry.running = false;
         safeCleanup();
       });
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
         appendText(stdoutDecoder.end());
         appendText(stderrDecoder.end());
+        if (entry.cgroupScopeUnit && (code !== 0 || signal !== null)) {
+          const oom = inspectCgroupOomKill(
+            entry.cgroupScopeUnit,
+            entry.hostRuntimeEnv,
+          );
+          if (oom.oomKilled) {
+            const banner = formatCgroupOomMessage({
+              memoryMax: entry.appliedMemoryMax ?? "unknown",
+              profile: entry.resourceProfile ?? "default",
+              exitCode: code,
+              signal,
+              ...(oom.oomKills !== undefined ? { oomKills: oom.oomKills } : {}),
+              ...(oom.memoryPeakBytes !== undefined
+                ? { memoryPeakBytes: oom.memoryPeakBytes }
+                : {}),
+            });
+            appendText(`\n${banner}`);
+          }
+        }
         entry.running = false;
         entry.exitCode = code;
         safeCleanup();
@@ -349,15 +408,16 @@ export class BackgroundProcessManager {
 
       const baseInitial =
         capOutput(entry.output.trim(), 4000).text || "(no output yet)";
+      const withWarning = unsandboxedWarning
+        ? `${unsandboxedWarning}\n${baseInitial}`
+        : baseInitial;
       return {
         ok: true,
         processId: id,
         pid: entry.pid,
         running: entry.running,
         exitCode: entry.exitCode,
-        initialOutput: unsandboxedWarning
-          ? `${unsandboxedWarning}\n${baseInitial}`
-          : baseInitial,
+        initialOutput: `${withWarning}\n${entry.sandboxProfileTag}`,
       };
     } finally {
       releaseSlot();
@@ -376,7 +436,7 @@ export class BackgroundProcessManager {
     const capped = body ? capOutput(body, Math.max(200, Math.min(16_000, tailChars))).text : "(no output)";
     return {
       ok: true,
-      text: `[${entry.id}] ${status}\n${capped}`,
+      text: `[${entry.id}] ${status} ${entry.sandboxProfileTag}\n${capped}`,
     };
   }
 

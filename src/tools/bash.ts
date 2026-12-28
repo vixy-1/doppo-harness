@@ -9,7 +9,14 @@ import {
   formatGateError,
   recordGateDecision,
 } from "./safety/pre-tool-gate.js";
-import { buildShellSandboxInvocation } from "./safety/sandbox-runner.js";
+import {
+  buildShellSandboxInvocation,
+  formatCgroupOomMessage,
+  formatSandboxProfileTag,
+  inspectCgroupOomKill,
+  type SandboxResourceLimits,
+  type SandboxResourceProfile,
+} from "./safety/sandbox-runner.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
 export const BASH_DEFAULT_TIMEOUT_MS = 120_000;
@@ -182,6 +189,10 @@ export interface BashToolOptions {
   hostEnv?: NodeJS.ProcessEnv;
   /** Optional warning sink when running unsandboxed via non-Linux opt-in (defaults to `console.warn`). */
   onWarning?: (warning: string) => void;
+  /** Optional explicit sandbox resource profile override (defaults to fail-closed classifier). */
+  resourceProfile?: SandboxResourceProfile;
+  /** Optional explicit cgroup resource limits override (for testing/specialized callers). */
+  resourceLimits?: SandboxResourceLimits | false;
 }
 
 export function createBashTool(
@@ -270,6 +281,12 @@ export function createBashTool(
         hostEnv,
         platform,
         warningContext: "bash",
+        ...(options.resourceProfile !== undefined
+          ? { resourceProfile: options.resourceProfile }
+          : {}),
+        ...(options.resourceLimits !== undefined
+          ? { resourceLimits: options.resourceLimits }
+          : {}),
       });
       if (!sandboxSpec.ok) {
         recordGateDecision(ctx.onGateDecision, "bash", {
@@ -297,8 +314,13 @@ export function createBashTool(
         (options.onWarning ?? console.warn)(unsandboxedWarning);
       }
 
-      const attachWarning = (output: string): string =>
-        unsandboxedWarning ? `${unsandboxedWarning}\n${output}` : output;
+      const profileTag = formatSandboxProfileTag(sandboxSpec);
+      const formatOutput = (output: string): string => {
+        const withWarning = unsandboxedWarning
+          ? `${unsandboxedWarning}\n${output}`
+          : output;
+        return `${withWarning}\n${profileTag}`;
+      };
       const runCleanup = (): void => {
         try {
           sandboxSpec.cleanup?.();
@@ -320,7 +342,7 @@ export function createBashTool(
           runCleanup();
           resolve({
             ok: false,
-            output: attachWarning("ERROR: bash: aborted by stop signal"),
+            output: formatOutput("ERROR: bash: aborted by stop signal"),
           });
           return;
         }
@@ -354,7 +376,7 @@ export function createBashTool(
           runCleanup();
           resolve({
             ok: false,
-            output: attachWarning(
+            output: formatOutput(
               `ERROR: bash: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
             ),
           });
@@ -370,7 +392,7 @@ export function createBashTool(
           runCleanup();
           resolve({
             ok: result.ok,
-            output: attachWarning(result.output),
+            output: formatOutput(result.output),
           });
         };
 
@@ -433,7 +455,7 @@ export function createBashTool(
         child.on("error", (err) => {
           finish({ ok: false, output: `ERROR: bash: ${err.message}` });
         });
-        child.on("close", (code) => {
+        child.on("close", (code, signal) => {
           appendStdout(stdoutDecoder.end());
           appendStderr(stderrDecoder.end());
           if (finished) {
@@ -445,6 +467,27 @@ export function createBashTool(
             finish(settledReason);
             return;
           }
+
+          let oomBanner: string | undefined;
+          if (sandboxSpec.cgroupScopeUnit && (code !== 0 || signal !== null)) {
+            const oom = inspectCgroupOomKill(
+              sandboxSpec.cgroupScopeUnit,
+              sandboxSpec.env,
+            );
+            if (oom.oomKilled) {
+              oomBanner = formatCgroupOomMessage({
+                memoryMax: sandboxSpec.appliedLimits?.memoryMax ?? "unknown",
+                profile: sandboxSpec.resourceProfile ?? "default",
+                exitCode: code,
+                signal,
+                ...(oom.oomKills !== undefined ? { oomKills: oom.oomKills } : {}),
+                ...(oom.memoryPeakBytes !== undefined
+                  ? { memoryPeakBytes: oom.memoryPeakBytes }
+                  : {}),
+              });
+            }
+          }
+
           const combined = combineOutput(stdout, stderr, code);
           const streamTruncated = stdoutTruncated || stderrTruncated;
           let capped: { text: string; truncated: boolean };
@@ -464,10 +507,11 @@ export function createBashTool(
           } else {
             capped = capOutput(combined.output);
           }
+          const baseOutput =
+            capped.truncated || streamTruncated ? capped.text : combined.output;
           finish({
-            ok: combined.ok,
-            output:
-              capped.truncated || streamTruncated ? capped.text : combined.output,
+            ok: oomBanner ? false : combined.ok,
+            output: oomBanner ? `${oomBanner}\n${baseOutput}` : baseOutput,
           });
         });
       });

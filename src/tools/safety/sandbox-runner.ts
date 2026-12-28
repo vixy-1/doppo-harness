@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -117,7 +119,7 @@ export interface SandboxResourceLimits {
 }
 
 export const DEFAULT_SANDBOX_TASKS_MAX = 256;
-export const DEFAULT_SANDBOX_MEMORY_MAX = "256M";
+export const DEFAULT_SANDBOX_MEMORY_MAX = "2G";
 export const DEFAULT_SANDBOX_MEMORY_SWAP_MAX = "0";
 
 export const VERIFICATION_SANDBOX_TASKS_MAX = 512;
@@ -413,6 +415,12 @@ export interface SandboxSpawnSpec {
   ok: true;
   /** True when wrapped in Linux OS sandbox (`bwrap` + optional cgroup v2); false ONLY for explicit non-Linux opt-in. */
   sandboxed: boolean;
+  /** Resource profile applied to this execution (`default`, `verification`, or `unsandboxed`). */
+  resourceProfile?: SandboxResourceProfile | "unsandboxed";
+  /** Effective cgroup v2 resource limits applied via `systemd-run`, when active. */
+  appliedLimits?: Readonly<Required<SandboxResourceLimits>>;
+  /** Unique transient systemd user scope unit name (`doppo-sbx-*.scope`) for post-exit OOM inspection. */
+  cgroupScopeUnit?: string;
   /** Non-empty warning string emitted whenever `sandboxed === false`. */
   warning?: string;
   /** Per-run isolated temp directory created for non-Linux opt-in runs. */
@@ -423,6 +431,141 @@ export interface SandboxSpawnSpec {
   args: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+}
+
+export interface CgroupOomInspection {
+  readonly inspected: boolean;
+  readonly oomKilled: boolean;
+  readonly result?: string;
+  readonly oomKills?: string;
+  readonly memoryPeakBytes?: string;
+  readonly error?: string;
+}
+
+/** systemd uses UINT64_MAX (`2^64 - 1`) as sentinel for `[not set]` on unloaded scopes. */
+const SYSTEMD_UINT64_UNSET = 18446744073709551615n;
+
+/**
+ * Inspects a finished transient `systemd-run --user --scope` unit to
+ * deterministically detect kernel cgroup v2 OOM kills (`Result=oom-kill` or
+ * non-sentinel `OOMKills > 0`) and immediately clears any failed unit state.
+ */
+export function inspectCgroupOomKill(
+  scopeUnit: string,
+  hostRuntimeEnv: NodeJS.ProcessEnv = process.env,
+): CgroupOomInspection {
+  if (process.platform !== "linux" || !/^doppo-sbx-[0-9a-f]+\.scope$/.test(scopeUnit)) {
+    return { inspected: false, oomKilled: false };
+  }
+
+  let raw = "";
+  try {
+    raw = execFileSync(
+      "systemctl",
+      [
+        "--user",
+        "show",
+        scopeUnit,
+        "-p",
+        "Result",
+        "-p",
+        "OOMKills",
+        "-p",
+        "MemoryPeak",
+      ],
+      {
+        encoding: "utf8",
+        timeout: 2_000,
+        env: hostRuntimeEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+  } catch (err: unknown) {
+    return {
+      inspected: false,
+      oomKilled: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const kv = new Map<string, string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) {
+      kv.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+    }
+  }
+
+  const result = kv.get("Result");
+  const rawOomKills = kv.get("OOMKills");
+  const rawMemoryPeak = kv.get("MemoryPeak");
+
+  let parsedOomKills: bigint | null = null;
+  if (rawOomKills && /^\d+$/.test(rawOomKills)) {
+    const n = BigInt(rawOomKills);
+    if (n > 0n && n < SYSTEMD_UINT64_UNSET) {
+      parsedOomKills = n;
+    }
+  }
+
+  let validMemoryPeak: string | undefined;
+  if (rawMemoryPeak && /^\d+$/.test(rawMemoryPeak)) {
+    const peak = BigInt(rawMemoryPeak);
+    if (peak > 0n && peak < SYSTEMD_UINT64_UNSET) {
+      validMemoryPeak = rawMemoryPeak;
+    }
+  }
+
+  const oomKilled = result === "oom-kill" || parsedOomKills !== null;
+
+  // Clean up transient failed unit so repeated OOMs/failures never leak systemd state.
+  if (oomKilled || (result !== undefined && result !== "success")) {
+    try {
+      execFileSync("systemctl", ["--user", "reset-failed", scopeUnit], {
+        timeout: 1_500,
+        env: hostRuntimeEnv,
+        stdio: ["ignore", "ignore", "ignore"],
+      });
+    } catch (resetErr: unknown) {
+      // Unit may already have unloaded cleanly; surface only non-fatal note if needed.
+      void resetErr;
+    }
+  }
+
+  return {
+    inspected: true,
+    oomKilled,
+    ...(result !== undefined ? { result } : {}),
+    ...(parsedOomKills !== null ? { oomKills: parsedOomKills.toString() } : {}),
+    ...(validMemoryPeak !== undefined ? { memoryPeakBytes: validMemoryPeak } : {}),
+  };
+}
+
+export function formatSandboxProfileTag(spec: SandboxSpawnSpec): string {
+  if (!spec.sandboxed) {
+    return "[sandbox: profile=unsandboxed]";
+  }
+  const profile = spec.resourceProfile ?? "default";
+  if (spec.appliedLimits) {
+    return `[sandbox: profile=${profile}, memory_max=${spec.appliedLimits.memoryMax}, tasks_max=${spec.appliedLimits.tasksMax}]`;
+  }
+  return `[sandbox: profile=${profile}, cgroup=none]`;
+}
+
+export function formatCgroupOomMessage(params: {
+  memoryMax: string;
+  profile: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  oomKills?: string;
+  memoryPeakBytes?: string;
+}): string {
+  const peakSuffix = params.memoryPeakBytes
+    ? `, memory_peak=${Math.round(Number(params.memoryPeakBytes) / (1024 * 1024))}M`
+    : "";
+  const killsSuffix = params.oomKills ? `, oom_kills=${params.oomKills}` : "";
+  const signalSuffix = params.signal ? `, signal=${params.signal}` : "";
+  return `[OOM_KILLED] cgroup MemoryMax (${params.memoryMax}, profile=${params.profile}) 超過により強制終了されました (exit=${params.exitCode ?? "unknown"}${signalSuffix}${killsSuffix}${peakSuffix})`;
 }
 
 export type SandboxInvocationResult = SandboxSpawnSpec | SandboxRuntimeError;
@@ -929,6 +1072,7 @@ export function buildShellSandboxInvocation(
       return {
         ok: true,
         sandboxed: false,
+        resourceProfile: "unsandboxed",
         warning,
         tempDir,
         cleanup,
@@ -1041,22 +1185,27 @@ export function buildShellSandboxInvocation(
 
   bwrapArgs.push("--", "/bin/sh", "-c", options.command);
 
+  const profile =
+    options.resourceProfile ?? classifySandboxResourceProfile(options.command);
   const limits = options.resourceLimits;
   if (limits !== false && runtime.systemdRunPath) {
-    const profile =
-      options.resourceProfile ?? classifySandboxResourceProfile(options.command);
     const profileDefaults = SANDBOX_RESOURCE_PROFILES[profile];
     const tasksMax = limits?.tasksMax ?? profileDefaults.tasksMax;
     const memoryMax = limits?.memoryMax ?? profileDefaults.memoryMax;
     const memorySwapMax =
       limits?.memorySwapMax ?? profileDefaults.memorySwapMax;
+    const unitBase = `doppo-sbx-${crypto.randomBytes(6).toString("hex")}`;
     return {
       ok: true,
       sandboxed: true,
+      resourceProfile: profile,
+      appliedLimits: { tasksMax, memoryMax, memorySwapMax },
+      cgroupScopeUnit: `${unitBase}.scope`,
       command: runtime.systemdRunPath,
       args: [
         "--user",
         "--scope",
+        `--unit=${unitBase}`,
         "-p",
         `TasksMax=${tasksMax}`,
         "-p",
@@ -1076,6 +1225,7 @@ export function buildShellSandboxInvocation(
   return {
     ok: true,
     sandboxed: true,
+    resourceProfile: profile,
     command: runtime.bwrapPath,
     args: bwrapArgs,
     cwd: realRootDir,
