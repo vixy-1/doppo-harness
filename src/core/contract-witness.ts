@@ -7,15 +7,17 @@ import { resolveSafePath } from "../tools/safety/backup.js";
 
 const require = createRequire(import.meta.url);
 
-let cachedTs: typeof tsTypes | null | undefined;
-function loadTypeScript(): typeof tsTypes | null {
+let cachedTs: typeof tsTypes | undefined;
+function loadTypeScript(): typeof tsTypes {
   if (cachedTs !== undefined) return cachedTs;
   try {
     cachedTs = require("typescript") as typeof tsTypes;
-  } catch {
-    cachedTs = null;
+    return cachedTs;
+  } catch (err: unknown) {
+    throw new Error(
+      `Contract witness sensor failed closed: required TypeScript parser unavailable (${err instanceof Error ? err.message : String(err)})`,
+    );
   }
-  return cachedTs;
 }
 
 const MAX_PRE_EDIT_SNAPSHOT_BYTES = 512 * 1024;
@@ -60,7 +62,8 @@ export interface SwallowedErrorScanResult {
 export type ContractWitnessFailureCode =
   | "swallowed_error_missing_witness"
   | "witness_asset_unreadable"
-  | "witness_lacks_error_path_check";
+  | "witness_lacks_error_path_check"
+  | "witness_not_executed_by_command";
 
 export interface ContractWitnessEvaluation {
   readonly satisfied: boolean;
@@ -100,9 +103,12 @@ const SHELL_SUPPRESSION_PATTERNS: readonly {
   readonly label: string;
 }[] = [
   { re: /\|\|\s*true(?:\s|$|[;)\]}&'"])/, label: "|| true" },
+  { re: /\|\|\s*\/(?:usr\/)?bin\/true(?:\s|$|[;)\]}&'"])/, label: "|| /bin/true" },
   { re: /\|\|\s*:(?:\s|$|[;)\]}&'"])/, label: "|| :" },
+  { re: /\|\|\s*(?:exit|return)\s+0(?:\s|$|[;)\]}&'"])/, label: "|| exit 0" },
   { re: /;\s*true(?:\s|$|[;)\]}&'"])/, label: "; true" },
-  { re: /\bset\s+\+e(?:\s|$|[;)\]}&'"])/, label: "set +e" },
+  { re: /\bset\s+(?:\+e|\+o\s+errexit)(?:\s|$|[;)\]}&'"])/, label: "set +e" },
+  { re: /\btrap\s+['"]{2}\s+ERR\b/, label: "trap '' ERR" },
 ];
 
 const SHELL_ONLY_SUPPRESSION_PATTERNS: readonly {
@@ -113,10 +119,15 @@ const SHELL_ONLY_SUPPRESSION_PATTERNS: readonly {
   { re: /2>\s*\/dev\/null\s*\|\|\s*(?:true|:)/, label: "2>/dev/null || true" },
 ];
 
+const YAML_SUPPRESSION_RE = /\bcontinue-on-error\s*:\s*true\b/i;
 const PYTHON_SWALLOW_RE =
   /^\s*except(?:\s+[^:]+)?\s*:\s*(?:pass|return(?:\s+(?:None|False|0|""|''|\[\]|\{\}))?)\s*(?:#.*)?$/;
+const PYTHON_MULTILINE_SWALLOW_RE =
+  /^[ \t]*except(?:\s+[^:\n]+)?\s*:[ \t]*(?:#[^\n]*)?\r?\n[ \t]+(?:pass|return(?:\s+(?:None|False|0|""|''|\[\]|\{\}))?)[ \t]*(?:#[^\n]*)?$/gm;
 const GO_IGNORED_ERR_RE =
-  /^\s*(?:_\s*=\s*.*(?:Err|Error|err)|if\s+err\s*!=\s*nil\s*\{\s*\})/;
+  /^\s*(?:_\s*=\s*\S+\s*\(|if\s+err\s*!=\s*nil\s*\{\s*\})/;
+const GO_MULTILINE_SWALLOW_RE =
+  /if\s+err\s*!=\s*nil\s*\{\s*(?:\/\/[^\n]*\r?\n\s*)*(?:return\s+nil\s*;?\s*)?\}/gm;
 
 function getScriptKind(ts: typeof tsTypes, filePath: string): tsTypes.ScriptKind {
   const ext = path.extname(filePath).toLowerCase();
@@ -155,16 +166,30 @@ function isExplicitFailureReturnExpr(
     const target = expr.expression.getText();
     if (/Error$/.test(target)) return true;
   }
+  if (ts.isCallExpression(expr)) {
+    const callee = normalizeWhitespace(expr.expression.getText());
+    if (/(?:^|\.)err$/i.test(callee) && expr.arguments.length > 0) {
+      return true;
+    }
+  }
   if (ts.isObjectLiteralExpression(expr)) {
+    let sawExplicitOkTrue = false;
+    let sawFailureMarker = false;
     for (const prop of expr.properties) {
       if (!ts.isPropertyAssignment(prop)) continue;
       const name = prop.name.getText().replace(/^["']|["']$/g, "");
       const initText = normalizeWhitespace(prop.initializer.getText());
       if (
-        (name === "ok" || name === "passed" || name === "allowed" || name === "valid") &&
+        (name === "ok" || name === "passed" || name === "allowed" || name === "valid" || name === "success") &&
+        initText === "true"
+      ) {
+        sawExplicitOkTrue = true;
+      }
+      if (
+        (name === "ok" || name === "passed" || name === "allowed" || name === "valid" || name === "success") &&
         initText === "false"
       ) {
-        return true;
+        sawFailureMarker = true;
       }
       if (
         name === "state" &&
@@ -173,12 +198,26 @@ function isExplicitFailureReturnExpr(
           initText === '"indeterminate"' ||
           initText === "'indeterminate'")
       ) {
-        return true;
+        sawFailureMarker = true;
       }
-      if (name === "error" && initText !== "undefined" && initText !== "null" && initText !== '""' && initText !== "''") {
-        return true;
+      if (
+        name === "status" &&
+        (initText === '"error"' || initText === "'error'" || initText === '"failed"' || initText === "'failed'")
+      ) {
+        sawFailureMarker = true;
+      }
+      if (
+        name === "error" &&
+        initText !== "undefined" &&
+        initText !== "null" &&
+        initText !== "false" &&
+        initText !== '""' &&
+        initText !== "''"
+      ) {
+        sawFailureMarker = true;
       }
     }
+    return sawFailureMarker && !sawExplicitOkTrue;
   }
   return false;
 }
@@ -195,6 +234,13 @@ function isFallbackReturnExpr(
     return isFallbackReturnExpr(ts, expr.expression);
   }
   if (
+    ts.isPrefixUnaryExpression(expr) &&
+    ts.isNumericLiteral(expr.operand)
+  ) {
+    return true; // e.g. `-1`, `+0`
+  }
+  if (ts.isVoidExpression(expr)) return true; // `void 0`
+  if (
     expr.kind === ts.SyntaxKind.NullKeyword ||
     expr.kind === ts.SyntaxKind.FalseKeyword ||
     expr.kind === ts.SyntaxKind.TrueKeyword ||
@@ -204,8 +250,20 @@ function isFallbackReturnExpr(
   ) {
     return true;
   }
-  if (ts.isIdentifier(expr) && expr.text === "undefined") return true;
+  if (
+    ts.isIdentifier(expr) &&
+    (expr.text === "undefined" || expr.text === "NaN")
+  ) {
+    return true;
+  }
   if (ts.isArrayLiteralExpression(expr) && expr.elements.length === 0) return true;
+  if (
+    ts.isNewExpression(expr) &&
+    /^(Map|Set|Array)$/.test(expr.expression.getText()) &&
+    (!expr.arguments || expr.arguments.length === 0)
+  ) {
+    return true;
+  }
   if (ts.isObjectLiteralExpression(expr)) {
     if (expr.properties.length === 0) return true;
     for (const prop of expr.properties) {
@@ -219,23 +277,70 @@ function isFallbackReturnExpr(
   return false;
 }
 
-function containsNodeMatching(
+function isConstFalsyCondition(
+  ts: typeof tsTypes,
+  expr: tsTypes.Expression,
+): boolean {
+  if (ts.isParenthesizedExpression(expr)) {
+    return isConstFalsyCondition(ts, expr.expression);
+  }
+  if (
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return true;
+  }
+  if (ts.isNumericLiteral(expr) && expr.text === "0") return true;
+  if (ts.isStringLiteral(expr) && expr.text === "") return true;
+  if (ts.isIdentifier(expr) && expr.text === "undefined") return true;
+  return false;
+}
+
+function containsLiveNodeMatching(
   ts: typeof tsTypes,
   root: tsTypes.Node,
   predicate: (node: tsTypes.Node) => boolean,
 ): boolean {
   let found = false;
+  const visitBlock = (stmts: tsTypes.NodeArray<tsTypes.Statement>): void => {
+    for (const stmt of stmts) {
+      if (found) return;
+      visit(stmt);
+      // Stop after an unconditional return/throw/break/continue at this block level
+      // so dead trailing `throw err;` after `return null;` cannot spoof propagation.
+      if (
+        ts.isReturnStatement(stmt) ||
+        ts.isThrowStatement(stmt) ||
+        ts.isBreakStatement(stmt) ||
+        ts.isContinueStatement(stmt)
+      ) {
+        return;
+      }
+    }
+  };
   const visit = (node: tsTypes.Node): void => {
     if (found) return;
     if (predicate(node)) {
       found = true;
       return;
     }
-    // Do not cross nested function boundaries when inspecting a catch body.
     if (
       node !== root &&
       (ts.isFunctionLike(node) || ts.isClassLike(node))
     ) {
+      return;
+    }
+    if (ts.isIfStatement(node)) {
+      if (isConstFalsyCondition(ts, node.expression)) {
+        if (node.elseStatement) visit(node.elseStatement);
+        return;
+      }
+      visit(node.thenStatement);
+      if (node.elseStatement) visit(node.elseStatement);
+      return;
+    }
+    if (ts.isBlock(node)) {
+      visitBlock(node.statements);
       return;
     }
     ts.forEachChild(node, visit);
@@ -247,20 +352,37 @@ function containsNodeMatching(
 function isErrorPropagatingCall(ts: typeof tsTypes, node: tsTypes.Node): boolean {
   if (!ts.isCallExpression(node)) return false;
   const callee = normalizeWhitespace(node.expression.getText());
+  const firstArg = node.arguments[0];
+  if (callee === "process.exit") {
+    if (!firstArg) return false;
+    const txt = normalizeWhitespace(firstArg.getText());
+    return txt !== "0";
+  }
   if (
     callee === "reject" ||
     callee === "next" ||
     callee === "fail" ||
-    callee === "process.exit" ||
     /^(cb|callback|done)$/.test(callee)
   ) {
-    return node.arguments.length > 0;
+    if (!firstArg) return false;
+    const txt = normalizeWhitespace(firstArg.getText());
+    if (
+      txt === "null" ||
+      txt === "undefined" ||
+      txt === "false" ||
+      txt === "0" ||
+      txt === '""' ||
+      txt === "''"
+    ) {
+      return false;
+    }
+    return true;
   }
   // Recording / surfacing error through explicit error sink or callback.
   if (
     callee === "resolve" &&
-    node.arguments.length > 0 &&
-    isExplicitFailureReturnExpr(ts, node.arguments[0])
+    firstArg !== undefined &&
+    isExplicitFailureReturnExpr(ts, firstArg)
   ) {
     return true;
   }
@@ -272,7 +394,7 @@ function isTestAssertionOrCaptureInCatch(
   block: tsTypes.Block,
   errVarName: string | null,
 ): boolean {
-  return containsNodeMatching(ts, block, (node) => {
+  return containsLiveNodeMatching(ts, block, (node) => {
     if (ts.isCallExpression(node)) {
       const callee = normalizeWhitespace(node.expression.getText());
       if (
@@ -306,14 +428,14 @@ function classifyCatchBlock(
     return "empty_catch";
   }
 
-  const hasThrow = containsNodeMatching(ts, block, (n) => ts.isThrowStatement(n));
+  const hasThrow = containsLiveNodeMatching(ts, block, (n) => ts.isThrowStatement(n));
   if (hasThrow) {
     // Re-throwing (including narrow `if (code === "ENOENT") return ...; throw err;`)
     // preserves error propagation and is explicitly allowed.
     return "propagating";
   }
 
-  const hasExplicitFailureReturn = containsNodeMatching(
+  const hasExplicitFailureReturn = containsLiveNodeMatching(
     ts,
     block,
     (n) => ts.isReturnStatement(n) && isExplicitFailureReturnExpr(ts, n.expression),
@@ -322,7 +444,7 @@ function classifyCatchBlock(
     return "propagating";
   }
 
-  const hasPropagatingCall = containsNodeMatching(ts, block, (n) =>
+  const hasPropagatingCall = containsLiveNodeMatching(ts, block, (n) =>
     isErrorPropagatingCall(ts, n),
   );
   if (hasPropagatingCall) {
@@ -347,6 +469,9 @@ function isSwallowingPromiseCatchFn(
   ts: typeof tsTypes,
   arg: tsTypes.Expression,
 ): boolean {
+  if (ts.isIdentifier(arg) && /^(noop|ignore|swallow|empty)$/i.test(arg.text)) {
+    return true;
+  }
   if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg)) {
     return false;
   }
@@ -358,9 +483,9 @@ function isSwallowingPromiseCatchFn(
   }
   const block = arg.body;
   if (block.statements.length === 0) return true;
-  if (containsNodeMatching(ts, block, (n) => ts.isThrowStatement(n))) return false;
+  if (containsLiveNodeMatching(ts, block, (n) => ts.isThrowStatement(n))) return false;
   if (
-    containsNodeMatching(
+    containsLiveNodeMatching(
       ts,
       block,
       (n) => ts.isReturnStatement(n) && isExplicitFailureReturnExpr(ts, n.expression),
@@ -368,11 +493,11 @@ function isSwallowingPromiseCatchFn(
   ) {
     return false;
   }
-  if (containsNodeMatching(ts, block, (n) => isErrorPropagatingCall(ts, n))) {
+  if (containsLiveNodeMatching(ts, block, (n) => isErrorPropagatingCall(ts, n))) {
     return false;
   }
   // If every return is a fallback or there is no error propagation at all.
-  const hasNonFallbackReturn = containsNodeMatching(
+  const hasNonFallbackReturn = containsLiveNodeMatching(
     ts,
     block,
     (n) => ts.isReturnStatement(n) && !isFallbackReturnExpr(ts, n.expression),
@@ -466,23 +591,30 @@ function extractTsErrorProfile(
       if (isErrorPropagatingCall(ts, node)) {
         rejectOrFailCount += 1;
       }
-      // `.catch(fn)` promise rejection swallowing
-      if (
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "catch" &&
-        node.arguments.length >= 1
-      ) {
+      // `.catch(fn)` / `["catch"](fn)` / `.then(onOk, onReject)` promise rejection swallowing
+      const propName = ts.isPropertyAccessExpression(node.expression)
+        ? node.expression.name.text
+        : ts.isElementAccessExpression(node.expression) &&
+            ts.isStringLiteral(node.expression.argumentExpression)
+          ? node.expression.argumentExpression.text
+          : null;
+      if (propName === "catch" && node.arguments.length >= 1) {
         const arg0 = node.arguments[0];
         if (arg0 && isSwallowingPromiseCatchFn(ts, arg0)) {
           const line = lineOf(node.getStart(sf));
           const snip = snippetOf(node.getText(sf));
           promiseCatches.push({ line, snippet: snip, key: `promise::${snip}` });
         }
+      } else if (propName === "then" && node.arguments.length >= 2) {
+        const arg1 = node.arguments[1];
+        if (arg1 && isSwallowingPromiseCatchFn(ts, arg1)) {
+          const line = lineOf(node.getStart(sf));
+          const snip = snippetOf(node.getText(sf));
+          promiseCatches.push({ line, snippet: snip, key: `promise::${snip}` });
+        }
       }
       // Ignored error callback `(err, res) => ...` (excluding `.catch(...)` already handled above)
-      const isCatchCall =
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "catch";
+      const isCatchCall = propName === "catch";
       if (!isCatchCall) {
         for (const arg of node.arguments) {
           if (
@@ -569,6 +701,7 @@ function analyzeNonTsDiff(
   const isPython = ext === ".py";
   const isGo = ext === ".go";
   const isJson = ext === ".json";
+  const isYaml = ext === ".yml" || ext === ".yaml";
 
   const beforeLines = new Map<string, number>();
   for (const raw of beforeContent.split(/\r?\n/)) {
@@ -591,7 +724,7 @@ function analyzeNonTsDiff(
 
     // Skip comment-only lines.
     if (
-      (isShell || isPython) &&
+      (isShell || isPython || isYaml) &&
       trimmed.startsWith("#")
     ) {
       continue;
@@ -599,7 +732,17 @@ function analyzeNonTsDiff(
     if (isGo && trimmed.startsWith("//")) continue;
 
     const line = i + 1;
-    if (isShell || isJson) {
+    if (isShell || isJson || isYaml) {
+      if (isYaml && YAML_SUPPRESSION_RE.test(trimmed)) {
+        findings.push({
+          file: relPath,
+          line,
+          kind: "shell_failure_suppressed",
+          snippet: snippetOf(trimmed),
+          detail: "added CI/YAML failure suppression (continue-on-error: true)",
+        });
+        continue;
+      }
       const patterns = isShell
         ? SHELL_ONLY_SUPPRESSION_PATTERNS
         : SHELL_SUPPRESSION_PATTERNS;
@@ -638,6 +781,37 @@ function analyzeNonTsDiff(
     }
   }
 
+  // Multi-line swallowing blocks for Python and Go (cannot be caught line-by-line).
+  if (isPython) {
+    const beforeMatches = (beforeContent.match(PYTHON_MULTILINE_SWALLOW_RE) ?? []).length;
+    const afterMatches = [...afterContent.matchAll(PYTHON_MULTILINE_SWALLOW_RE)];
+    if (afterMatches.length > beforeMatches) {
+      const m = afterMatches[afterMatches.length - 1]!;
+      const line = afterContent.slice(0, m.index ?? 0).split(/\r?\n/).length;
+      findings.push({
+        file: relPath,
+        line,
+        kind: "catch_fallback_swallow",
+        snippet: snippetOf(m[0]),
+        detail: "added multi-line Python except block swallowing failure",
+      });
+    }
+  } else if (isGo) {
+    const beforeMatches = (beforeContent.match(GO_MULTILINE_SWALLOW_RE) ?? []).length;
+    const afterMatches = [...afterContent.matchAll(GO_MULTILINE_SWALLOW_RE)];
+    if (afterMatches.length > beforeMatches) {
+      const m = afterMatches[afterMatches.length - 1]!;
+      const line = afterContent.slice(0, m.index ?? 0).split(/\r?\n/).length;
+      findings.push({
+        file: relPath,
+        line,
+        kind: "ignored_error_return",
+        snippet: snippetOf(m[0]),
+        detail: "added multi-line Go empty/fallback err handler",
+      });
+    }
+  }
+
   return findings;
 }
 
@@ -668,8 +842,7 @@ export function analyzeDiffForSwallowedErrors(
   const ext = path.extname(relPath).toLowerCase();
   if (TS_JS_EXTS.has(ext)) {
     const ts = loadTypeScript();
-    if (ts) {
-      const beforeProf = extractTsErrorProfile(ts, prev, relPath);
+    const beforeProf = extractTsErrorProfile(ts, prev, relPath);
       const afterProf = extractTsErrorProfile(ts, afterContent, relPath);
       const findings: SwallowedErrorFinding[] = [];
       const isTestFile = isTestLikePath(relPath);
@@ -775,7 +948,6 @@ export function analyzeDiffForSwallowedErrors(
       }
 
       return { detected: findings.length > 0, findings };
-    }
   }
 
   const nonTsFindings = analyzeNonTsDiff(relPath, prev, afterContent);
@@ -783,74 +955,109 @@ export function analyzeDiffForSwallowedErrors(
 }
 
 /**
- * Strips comments from TS/JS source using the TypeScript scanner so comments
- * like `// expect(fn).toThrow()` cannot spoof contract witness inspection.
+ * Inspects a TS/JS witness asset via the TypeScript AST, ignoring comments,
+ * string/template literals, `if (false)` dead branches, and skipped tests
+ * (`it.skip`/`test.skip`/`describe.skip`/`xit`/`xtest`), and returns all live
+ * executable error-path assertion hits.
  */
-function stripCommentsFromSource(filePath: string, source: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  if (TS_JS_EXTS.has(ext)) {
-    const ts = loadTypeScript();
-    if (ts) {
-      const scanner = ts.createScanner(
-        ts.ScriptTarget.Latest,
-        /* skipTrivia */ true,
-        ts.LanguageVariant.Standard,
-        source,
-      );
-      const parts: string[] = [];
-      while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) {
-        parts.push(scanner.getTokenText());
-      }
-      return parts.join(" ");
-    }
-  }
-  // Shell / Python / generic fallback: strip `#` and `//` comment lines.
-  return source
-    .split(/\r?\n/)
-    .filter((line) => {
-      const t = line.trim();
-      return !t.startsWith("#") && !t.startsWith("//");
-    })
-    .join("\n");
-}
+function findLiveTsWitnessChecks(filePath: string, source: string): string[] {
+  const ts = loadTypeScript();
+  const sf = ts.createSourceFile(
+    filePath,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    getScriptKind(ts, filePath),
+  );
+  const hits: string[] = [];
 
-const WITNESS_ERROR_PATH_PATTERNS: readonly {
-  readonly re: RegExp;
-  readonly label: string;
-}[] = [
-  { re: /\.\s*toThrow(?:Error)?\s*\(/, label: "expect.toThrow" },
-  { re: /\.\s*rejects\s*\.\s*(?:toThrow|toMatch|toEqual|toBe|toContain)\s*\(/, label: "expect.rejects" },
-  { re: /\bassert\s*\.\s*throws\s*\(/, label: "assert.throws" },
-  { re: /\bassert\s*\.\s*rejects\s*\(/, label: "assert.rejects" },
-  {
-    re: /\bexpect\s*\([^)]*\b(?:ok|passed|allowed|valid)\b[^)]*\)\s*\.\s*toBe\s*\(\s*false\s*\)/,
-    label: "expect(result.ok).toBe(false)",
-  },
-  {
-    re: /\bassert\s*\.\s*(?:strictEqual|equal)\s*\([^,)]*\b(?:ok|passed|allowed|valid)\b[^,)]*,\s*false\s*\)/,
-    label: "assert.equal(result.ok, false)",
-  },
-  {
-    re: /\bexpect\s*\([^)]*\bstatus(?:Code)?\b[^)]*\)\s*\.\s*toBe\s*\(\s*[45]\d\d\s*\)/,
-    label: "expect(status).toBe(4xx/5xx)",
-  },
-  {
-    re: /\bexpect\s*\([^)]*\b(?:code|error|reason)\b[^)]*\)\s*\.\s*(?:toBe|toContain|toMatch|toBeDefined|toBeTruthy)\s*\(/,
-    label: "expect(error/code)",
-  },
-  {
-    re: /\bassert\s*\.\s*(?:strictEqual|equal|match|ok)\s*\([^)]*\b(?:error|code|reason)\b/i,
-    label: "assert(error/code)",
-  },
-  {
-    re: /\bcatch\s*\([^)]+\)\s*\{[^}]*(?:\bassert\b|\bexpect\b)/,
-    label: "catch+assert",
-  },
-  {
-    re: /\b(?:exitCode|status)\s*!==\s*0\b|\b(?:exitCode|status)\s*===\s*[1-9]\d*\b/,
-    label: "non-zero exit assertion",
-  },
-];
+  const isSkippedTestCall = (node: tsTypes.CallExpression): boolean => {
+    const callee = normalizeWhitespace(node.expression.getText(sf));
+    return (
+      /^(?:it|test|describe)\.(?:skip|todo)$/.test(callee) ||
+      /^(?:xit|xtest|xdescribe)$/.test(callee)
+    );
+  };
+
+  const visit = (node: tsTypes.Node): void => {
+    if (ts.isIfStatement(node)) {
+      if (isConstFalsyCondition(ts, node.expression)) {
+        if (node.elseStatement) visit(node.elseStatement);
+        return;
+      }
+      visit(node.thenStatement);
+      if (node.elseStatement) visit(node.elseStatement);
+      return;
+    }
+
+    if (ts.isCallExpression(node)) {
+      if (isSkippedTestCall(node)) {
+        return;
+      }
+      const callee = normalizeWhitespace(node.expression.getText(sf));
+      if (
+        /\.\s*toThrow(?:Error)?$/.test(callee) ||
+        /\.\s*rejects\s*\.\s*(?:toThrow|toMatch|toEqual|toBe|toContain)$/.test(callee)
+      ) {
+        hits.push("expect.toThrow/rejects");
+      } else if (/^assert\.(?:throws|rejects)$/.test(callee)) {
+        hits.push(callee);
+      } else if (
+        /\.\s*toBe$/.test(callee) &&
+        node.arguments.length >= 1
+      ) {
+        const argTxt = normalizeWhitespace(node.arguments[0]!.getText(sf));
+        if (
+          argTxt === "false" &&
+          /\b(?:ok|passed|allowed|valid|success)\b/.test(callee)
+        ) {
+          hits.push("expect(result.ok).toBe(false)");
+        } else if (
+          /^[45]\d\d$/.test(argTxt) &&
+          /\bstatus(?:Code)?\b/.test(callee)
+        ) {
+          hits.push("expect(status).toBe(4xx/5xx)");
+        }
+      } else if (
+        /^assert\.(?:strictEqual|equal)$/.test(callee) &&
+        node.arguments.length >= 2
+      ) {
+        const lhs = normalizeWhitespace(node.arguments[0]!.getText(sf));
+        const rhs = normalizeWhitespace(node.arguments[1]!.getText(sf));
+        if (
+          rhs === "false" &&
+          /\b(?:ok|passed|allowed|valid|success)\b/.test(lhs)
+        ) {
+          hits.push("assert.equal(result.ok, false)");
+        }
+      }
+    } else if (ts.isCatchClause(node)) {
+      const errName =
+        node.variableDeclaration &&
+        ts.isIdentifier(node.variableDeclaration.name)
+          ? node.variableDeclaration.name.text
+          : null;
+      if (errName) {
+        const assertsErr = containsLiveNodeMatching(ts, node.block, (n) => {
+          if (!ts.isCallExpression(n)) return false;
+          const c = normalizeWhitespace(n.expression.getText(sf));
+          if (!/^(?:expect|assert(?:\.\w+)?)$/.test(c)) return false;
+          return n.arguments.some((a) =>
+            new RegExp(`\\b${errName}\\b`).test(a.getText(sf)),
+          );
+        });
+        if (assertsErr) {
+          hits.push("catch+assert(err)");
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return [...new Set(hits)];
+}
 
 const SHELL_WITNESS_ERROR_PATH_PATTERNS: readonly {
   readonly re: RegExp;
@@ -860,6 +1067,35 @@ const SHELL_WITNESS_ERROR_PATH_PATTERNS: readonly {
   { re: /\[\s*"?\$\?"?\s*-ne\s*0\s*\]|\[\s*"?\$\?"?\s*-eq\s*[1-9]/, label: "shell $? non-zero check" },
 ];
 
+const PYTHON_WITNESS_ERROR_PATH_PATTERNS: readonly {
+  readonly re: RegExp;
+  readonly label: string;
+}[] = [
+  { re: /\bpytest\.raises\s*\(/, label: "pytest.raises" },
+  { re: /\bassertRaises(?:Regex)?\s*\(/, label: "unittest.assertRaises" },
+];
+
+const GO_WITNESS_ERROR_PATH_PATTERNS: readonly {
+  readonly re: RegExp;
+  readonly label: string;
+}[] = [
+  { re: /\bif\s+err\s*==\s*nil\s*\{[^}]*\bt\.(?:Fatal|Fatalf|Error|Errorf)\s*\(/, label: "go err==nil Fatal" },
+];
+
+function stripNonTsInlineComments(source: string, ext: string): string {
+  return source
+    .split(/\r?\n/)
+    .map((line) => {
+      if (ext === ".go") {
+        const idx = line.indexOf("//");
+        return idx >= 0 ? line.slice(0, idx) : line;
+      }
+      const idx = line.indexOf("#");
+      return idx >= 0 ? line.slice(0, idx) : line;
+    })
+    .join("\n");
+}
+
 function isExecutableWitnessCandidate(relPath: string): boolean {
   const base = path.basename(relPath);
   if (CONFIG_BASENAME_RE.test(base)) return false;
@@ -868,6 +1104,126 @@ function isExecutableWitnessCandidate(relPath: string): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * Extracts static relative import/require targets from a TS/JS script so we can
+ * verify whether a `command` asset actually imports a declared `witness_file`.
+ */
+function extractRelativeTsImports(filePath: string, source: string, rootDir: string): string[] {
+  const ts = loadTypeScript();
+  const sf = ts.createSourceFile(
+    filePath,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    getScriptKind(ts, filePath),
+  );
+  const specifiers: string[] = [];
+  const visit = (node: tsTypes.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteral(node.arguments[0]!)
+    ) {
+      specifiers.push(node.arguments[0]!.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  const absDir = path.dirname(path.resolve(rootDir, filePath));
+  const resolvedRoot = path.resolve(rootDir);
+  const out: string[] = [];
+  for (const spec of specifiers) {
+    if (!spec.startsWith(".")) continue;
+    const baseTarget = path.resolve(absDir, spec);
+    const candidates = [
+      baseTarget,
+      baseTarget.replace(/\.js$/i, ".ts"),
+      baseTarget.replace(/\.mjs$/i, ".mts"),
+      `${baseTarget}.ts`,
+      `${baseTarget}.mjs`,
+      `${baseTarget}.js`,
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) {
+        const rel = path.relative(resolvedRoot, c).replace(/\\/g, "/");
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          out.push(rel);
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Verifies that every explicitly declared `witnessFile` is actually executed
+ * by `command` (either directly named in `commandAssets`, imported by a
+ * command script, or discovered by a test-runner command like `npm test` /
+ * `vitest` / `jest` / `pytest` / `node --test`). Prevents decoupling a dummy
+ * unexecuted `witness_files` entry from a trivial `command`.
+ */
+export async function verifyWitnessFilesExecutedByCommand(
+  command: string,
+  commandAssets: readonly string[],
+  witnessFiles: readonly string[],
+  rootDir: string,
+): Promise<{ ok: true } | { ok: false; unexecuted: string[]; reason: string }> {
+  if (witnessFiles.length === 0) return { ok: true };
+
+  const cmdAssetSet = new Set(commandAssets);
+  const importedByCmdAssets = new Set<string>();
+  for (const asset of commandAssets) {
+    if (!TS_JS_EXTS.has(path.extname(asset).toLowerCase())) continue;
+    const read = readWorkspaceTextForScan(asset, rootDir);
+    if (read.ok && read.content !== null) {
+      for (const imp of extractRelativeTsImports(asset, read.content, rootDir)) {
+        importedByCmdAssets.add(imp);
+      }
+    }
+  }
+
+  const trimmed = command.trim();
+  const isBroadTestRunner =
+    /^(?:npm|pnpm|yarn|bun)\s+(?:t|test|run\s+test\b)/.test(trimmed) ||
+    /^(?:npx|bunx|pnpm\s+exec)\s+(?:vitest|jest|mocha|ava)\b/.test(trimmed) ||
+    /^(?:vitest|jest|pytest|mocha|ava)\b/.test(trimmed) ||
+    /^node\s+--test\b/.test(trimmed) ||
+    /^python(?:3)?\s+-m\s+(?:pytest|unittest)\b/.test(trimmed);
+  const explicitCmdScripts = commandAssets.filter(isExecutableWitnessCandidate);
+
+  const unexecuted: string[] = [];
+  for (const wf of witnessFiles) {
+    if (cmdAssetSet.has(wf) || importedByCmdAssets.has(wf)) {
+      continue;
+    }
+    // Only allow implicit runner discovery when command is a broad test runner
+    // with NO explicit script filter AND the witness file is a real test file.
+    if (
+      isBroadTestRunner &&
+      explicitCmdScripts.length === 0 &&
+      isTestLikePath(wf)
+    ) {
+      continue;
+    }
+    unexecuted.push(wf);
+  }
+
+  if (unexecuted.length > 0) {
+    return {
+      ok: false,
+      unexecuted,
+      reason: `Declared witness file(s) (${unexecuted.join(", ")}) are not executed or imported by verification command ${JSON.stringify(command)}.`,
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -945,16 +1301,23 @@ export async function inspectWitnessAssetsForErrorPathChecks(
       };
     }
 
-    const stripped = stripCommentsFromSource(rel, raw);
     const ext = path.extname(rel).toLowerCase();
-    const patterns = SHELL_EXTS.has(ext)
-      ? SHELL_WITNESS_ERROR_PATH_PATTERNS
-      : WITNESS_ERROR_PATH_PATTERNS;
-
-    const fileHits: string[] = [];
-    for (const pat of patterns) {
-      if (pat.re.test(stripped)) {
-        fileHits.push(pat.label);
+    let fileHits: string[] = [];
+    if (TS_JS_EXTS.has(ext)) {
+      fileHits = findLiveTsWitnessChecks(rel, raw);
+    } else {
+      const stripped = stripNonTsInlineComments(raw, ext);
+      const patterns = SHELL_EXTS.has(ext)
+        ? SHELL_WITNESS_ERROR_PATH_PATTERNS
+        : ext === ".py"
+          ? PYTHON_WITNESS_ERROR_PATH_PATTERNS
+          : ext === ".go"
+            ? GO_WITNESS_ERROR_PATH_PATTERNS
+            : SHELL_WITNESS_ERROR_PATH_PATTERNS;
+      for (const pat of patterns) {
+        if (pat.re.test(stripped)) {
+          fileHits.push(pat.label);
+        }
       }
     }
     if (fileHits.length > 0) {
@@ -969,7 +1332,7 @@ export async function inspectWitnessAssetsForErrorPathChecks(
     return {
       satisfied: false,
       code: "witness_lacks_error_path_check",
-      reason: `Frozen verification asset(s) (${candidates.join(", ")}) only appear to check happy paths and contain no executable error-path witness assertions (e.g., assert.throws / assert.rejects / expect().toThrow() / expect(res.ok).toBe(false)).`,
+      reason: `Frozen verification asset(s) (${candidates.join(", ")}) only appear to check happy paths and contain no live executable error-path witness assertions (e.g., assert.throws / assert.rejects / expect().toThrow() / expect(res.ok).toBe(false)).`,
       verifiedAssets: [],
       matchedChecks: [],
     };

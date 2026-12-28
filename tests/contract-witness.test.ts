@@ -508,4 +508,77 @@ describe("Track 1: Contract Witness Sensor (swallowed-error diff detection & fro
       ).toMatch(/^[0-9a-f]{64}$/);
     });
   });
+
+  it("blocks adversarial spoofing (string literals, dead code, test.skip, decoupled witness_files, dead-branch throws, multi-line Python)", async () => {
+    // 1. Dead-branch throw & fake propagating calls still detected as swallowing
+    const deadThrow = analyzeDiffForSwallowedErrors(
+      "src/x.ts",
+      "export function f(s: string) { return JSON.parse(s); }\n",
+      "export function f(s: string) { try { return JSON.parse(s); } catch (e) { if (false) throw e; return null; } }\n",
+    );
+    expect(deadThrow.detected).toBe(true);
+
+    const exitZero = analyzeDiffForSwallowedErrors(
+      "src/x.ts",
+      "export function f(s: string) { return JSON.parse(s); }\n",
+      "export function f(s: string) { try { return JSON.parse(s); } catch { process.exit(0); } }\n",
+    );
+    expect(exitZero.detected).toBe(true);
+
+    const thenRejectSwallow = analyzeDiffForSwallowedErrors(
+      "src/p.ts",
+      "export function run(p: Promise<number>) { return p; }\n",
+      "export function run(p: Promise<number>) { return p.then((v) => v, () => -1); }\n",
+    );
+    expect(thenRejectSwallow.detected).toBe(true);
+
+    const pyMulti = analyzeDiffForSwallowedErrors(
+      "scripts/job.py",
+      "def run():\n    do_work()\n",
+      "def run():\n    try:\n        do_work()\n    except Exception:\n        pass\n",
+    );
+    expect(pyMulti.detected).toBe(true);
+
+    await withDisposableDir("doppo-cw-adv-", async (dir) => {
+      // 2. String-literal, if(false), and test.skip spoofing rejected by AST witness check
+      fs.writeFileSync(
+        path.join(dir, "spoof-ast.mjs"),
+        [
+          'const fake = "assert.throws(() => parse())";',
+          "if (false) { assert.throws(() => {}); }",
+          "test.skip('fake', () => { expect(() => {}).toThrow(); });",
+          "console.log(fake);",
+        ].join("\n"),
+        "utf8",
+      );
+      const spoofRes = await inspectWitnessAssetsForErrorPathChecks(
+        ["spoof-ast.mjs"],
+        dir,
+      );
+      expect(spoofRes.satisfied).toBe(false);
+      expect(spoofRes.code).toBe("witness_lacks_error_path_check");
+
+      // 3. Decoupled unexecuted witness_files rejected by VerificationFreezeController.freeze()
+      fs.writeFileSync(path.join(dir, "happy.mjs"), "console.log('ok');\n", "utf8");
+      fs.writeFileSync(
+        path.join(dir, "unrelated-witness.mjs"),
+        "import assert from 'node:assert/strict';\nassert.throws(() => { throw new Error('x'); });\n",
+        "utf8",
+      );
+      const session = new Session();
+      const freezeRes = await session.verification.freeze(
+        {
+          command: "node happy.mjs",
+          targets: ["src/a.mjs"],
+          witnessFiles: ["unrelated-witness.mjs"],
+        },
+        dir,
+        { bashApprovalMode: "never" },
+      );
+      expect(freezeRes.ok).toBe(false);
+      if (!freezeRes.ok) {
+        expect(freezeRes.code).toBe("witness_not_executed_by_command");
+      }
+    });
+  });
 });

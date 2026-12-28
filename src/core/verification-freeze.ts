@@ -13,6 +13,7 @@ import {
   formatContractWitnessRejection,
   inspectWitnessAssetsForErrorPathChecks,
   readWorkspaceTextForScan,
+  verifyWitnessFilesExecutedByCommand,
   type ContractWitnessFailureCode,
   type SwallowedErrorFinding,
 } from "./contract-witness.js";
@@ -739,6 +740,35 @@ export class VerificationFreezeController {
       };
     }
 
+    if (uniqueWitnessFiles.length > 0) {
+      const cmdAssetPaths = await extractVerifierAssetPaths(command, rootDir);
+      const execCheck = await verifyWitnessFilesExecutedByCommand(
+        command,
+        cmdAssetPaths,
+        uniqueWitnessFiles,
+        rootDir,
+      );
+      if (!execCheck.ok) {
+        this.recordAudit({
+          action: "contract_witness_rejected",
+          actor,
+          ...(opts.turn !== undefined ? { turn: opts.turn } : {}),
+          command,
+          reason: "witness_not_executed_by_command",
+          detail: execCheck.reason,
+        });
+        return {
+          ok: false,
+          code: "witness_not_executed_by_command",
+          detail: formatContractWitnessRejection(
+            "witness_not_executed_by_command",
+            this.getSwallowedErrorFindings(),
+            execCheck.reason,
+          ),
+        };
+      }
+    }
+
     // If explicitly binding witness files (or freezing while swallowed-error
     // findings are active), verify immediately that the frozen assets include
     // executable error-path witness checks (fail-closed).
@@ -861,6 +891,23 @@ export class VerificationFreezeController {
     );
     if (!assets.ok) {
       return null;
+    }
+    if (this.hasSwallowedErrorFindings()) {
+      const witnessEval = await inspectWitnessAssetsForErrorPathChecks(
+        Object.keys(assets.hashes),
+        rootDir,
+      );
+      if (!witnessEval.satisfied) {
+        this.recordAudit({
+          action: "contract_witness_rejected",
+          actor: "model",
+          ...(turn !== undefined ? { turn } : {}),
+          command: spec.command.trim(),
+          reason: witnessEval.code ?? "swallowed_error_missing_witness",
+          detail: witnessEval.reason,
+        });
+        return null;
+      }
     }
     const passCriteria: VerificationPassCriteria = {
       exitCode: 0,
@@ -1093,6 +1140,26 @@ export class VerificationFreezeController {
             } else {
               this.swallowedErrorFindings.delete(rel);
             }
+          }
+        }
+      }
+    }
+
+    // When bash / start_background_process mutates files without explicit
+    // `targetPaths`, re-scan all previously baselined / tracked targets so
+    // `sed -i` / `cat >` / `node -e` mutations cannot bypass the sensor.
+    if (editedPaths.length === 0 && (toolName === "bash" || toolName === "start_background_process")) {
+      for (const rel of this.preSessionBaselines.keys()) {
+        const baseline = this.preSessionBaselines.get(rel) ?? null;
+        const afterRead = readWorkspaceTextForScan(rel, rootDir);
+        if (afterRead.ok && afterRead.content !== null) {
+          const scan = analyzeDiffForSwallowedErrors(rel, baseline, afterRead.content);
+          if (scan.detected) {
+            const mutable = [...scan.findings];
+            this.swallowedErrorFindings.set(rel, mutable);
+            newFindings.push(...mutable);
+          } else {
+            this.swallowedErrorFindings.delete(rel);
           }
         }
       }
