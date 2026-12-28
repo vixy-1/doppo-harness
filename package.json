@@ -1,6 +1,6 @@
 {
   "name": "doppo-harness",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "TypeScript localhost agent harness powered by Vercel AI SDK Core and Hono",
   "type": "module",
   "bin": {
@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc && node scripts/copy-ui.mjs",
+    "prepare": "npm run build",
     "prepack": "npm run build",
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
@@ -49,12 +50,12 @@
     "@hono/node-server": "^1.19.0",
     "ai": "^6.0.0",
     "hono": "^4.13.23",
+    "typescript": "^5.7.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.7.0",
     "vitest": "^2.1.9"
   }
 }

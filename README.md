@@ -58,7 +58,13 @@ doppo
 ## クイックスタート
 
 ```bash
+# npm からインストール
 npm install -g doppo-harness
+doppo
+
+# GitHub (git) から直接インストール（最新 main またはリリース指定）
+npm install -g github:vixy-1/doppo-harness
+npm install -g github:vixy-1/doppo-harness#v0.6.5
 doppo
 ```
 
@@ -112,6 +118,9 @@ npm test           # 通常の回帰テスト
 ### v0.6.5
 - **破壊的変更（非 Linux 環境での既定 fail-closed）**: Linux OS レベル隔離（`bwrap` + `cgroup v2`）が利用できない非 Linux 環境（Windows ネイティブ / macOS）では、`bash` / `start_background_process` の非隔離実行を既定で拒否（fail-closed）するように変更しました。
 - **非 Linux 向け明示 opt-in（`DOPPO_ALLOW_UNSANDBOXED=1`）**: 環境変数 `DOPPO_ALLOW_UNSANDBOXED=1` を明示設定した場合に限り、起動時（`startup-warnings.jsonl`）および各 `bash` 系実行ごと（ツール出力・警告ログ・セッション JSONL `gate_decision`）に警告を残したうえで非隔離実行を許可します。Windows 環境では OS 隔離が機能する **WSL2 上での実行を強く推奨** します。Linux 環境では本環境変数を無視し、常に OS 隔離（および `bwrap` 不在時の fail-closed）を維持します。
+- **Linux OS 隔離・認証・ハードニング**: `bwrap` + `cgroup v2` 隔離（`default` / `verification` 双方 `MemoryMax=2G`, `MemorySwapMax=0`, `TasksMax=256/512`、実行プロファイル出力、cgroup OOM 明示診断）、ローカル認証ゲート（ワンタイムブートストラップコード交換・Cookie+CSRF・実行中設定弱体化ロック）、`read_url` / MCP ネットワーク default-deny、execution-risk ファイル自動適用保留を実装。
+- **検証・安全性・復旧機能**: 編集前凍結検証（SHA-256 変更自動失効）、エラー飲み込み差分を検知してエラー経路 witness を要求する Contract Witness Sensor、Async Safety 契約（turn epoch・単回使用ツール承認トークン・tool call/result 履歴不変条件）、クラッシュ復旧ジャーナル、行動ルーブリック記録、プロバイダ思考署名（Anthropic thinking signature / Gemini `thoughtSignature`）の永続化と再送に対応。
+- **git 直接インストール対応**: `prepare` ビルドフック追加および実行時 `typescript` 依存の正規化により、`npm install -g github:vixy-1/doppo-harness`（および `#v0.6.5` タグ指定）からの直接インストールに対応。
 
 ### v0.6.2
 - **ブラウザ UI 刷新（`horizon-night` 既定テーマ）**: 依存パッケージ追加なしの WebGL2 マルチパス HDR 大気ホライズン描画（3段異方性 Kawase 光学ボケ・ACES Filmic トーンマップ・ワークスペース中央追従インディゴ光）を導入し、`sky-twilight` / `sky-day` 切替やカスタム壁紙（`data/theme/custom.css`）とも両立。
