@@ -440,6 +440,7 @@ export interface CgroupOomInspection {
   readonly oomKills?: string;
   readonly memoryPeakBytes?: string;
   readonly error?: string;
+  readonly resetError?: string;
 }
 
 /** systemd uses UINT64_MAX (`2^64 - 1`) as sentinel for `[not set]` on unloaded scopes. */
@@ -519,6 +520,7 @@ export function inspectCgroupOomKill(
   const oomKilled = result === "oom-kill" || parsedOomKills !== null;
 
   // Clean up transient failed unit so repeated OOMs/failures never leak systemd state.
+  let resetError: string | undefined;
   if (oomKilled || (result !== undefined && result !== "success")) {
     try {
       execFileSync("systemctl", ["--user", "reset-failed", scopeUnit], {
@@ -527,8 +529,8 @@ export function inspectCgroupOomKill(
         stdio: ["ignore", "ignore", "ignore"],
       });
     } catch (resetErr: unknown) {
-      // Unit may already have unloaded cleanly; surface only non-fatal note if needed.
-      void resetErr;
+      resetError =
+        resetErr instanceof Error ? resetErr.message : String(resetErr);
     }
   }
 
@@ -538,6 +540,7 @@ export function inspectCgroupOomKill(
     ...(result !== undefined ? { result } : {}),
     ...(parsedOomKills !== null ? { oomKills: parsedOomKills.toString() } : {}),
     ...(validMemoryPeak !== undefined ? { memoryPeakBytes: validMemoryPeak } : {}),
+    ...(resetError !== undefined ? { resetError } : {}),
   };
 }
 
