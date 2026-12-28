@@ -17,6 +17,10 @@ const FreezeVerificationSchema = z
       .max(500)
       .refine((v) => !/[\r\n\0]/.test(v), "single-line command required"),
     targets: z.array(z.string().trim().min(1).max(1024)).max(200).optional(),
+    witness_files: z
+      .array(z.string().trim().min(1).max(1024))
+      .max(50)
+      .optional(),
     must_contain: z.array(z.string().min(1).max(200)).max(20).optional(),
     must_not_contain: z.array(z.string().min(1).max(200)).max(20).optional(),
     timeout_ms: z.number().int().min(1_000).max(120_000).optional(),
@@ -130,6 +134,9 @@ export function createUpdateGoalStateTool(): HarnessTool<GoalPatchInput> {
           {
             command: fv.command,
             ...(fv.targets !== undefined ? { targets: fv.targets } : {}),
+            ...(fv.witness_files !== undefined
+              ? { witnessFiles: fv.witness_files }
+              : {}),
             ...(fv.must_contain !== undefined
               ? { mustContain: fv.must_contain }
               : {}),

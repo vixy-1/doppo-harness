@@ -82,6 +82,7 @@ import {
   MAX_VERIFICATION_STALE_RETRIES,
   type FreezeVerificationInput,
 } from "./verification-freeze.js";
+import { capturePreEditSnapshots } from "./contract-witness.js";
 import {
   adaptRegistryForModel,
   applyEditFormatToProfile,
@@ -1864,6 +1865,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
                 rootDir,
               })
             : undefined;
+        const preEditSnapshots =
+          !dup.duplicate && targetPaths.length > 0
+            ? capturePreEditSnapshots(targetPaths, rootDir)
+            : undefined;
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
@@ -1882,6 +1887,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             turn,
             durationMs: Date.now() - toolStart,
             rootDir,
+            ...(preEditSnapshots !== undefined ? { preEditSnapshots } : {}),
           });
           effectiveOk = post.ok;
           effectiveOutput = post.output;

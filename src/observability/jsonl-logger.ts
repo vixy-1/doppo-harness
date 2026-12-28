@@ -6,6 +6,7 @@ import {
   stripToolCallsForLog,
 } from "../core/provider-metadata.js";
 import type { ToolCall, TurnUsage } from "../core/types.js";
+import type { VerificationFreezeAuditAction } from "../core/verification-freeze.js";
 
 export type LogEntry = { subagentId?: string } & (
   | {
@@ -120,17 +121,7 @@ export type LogEntry = { subagentId?: string } & (
       type: "verification_freeze";
       timestamp: string;
       turn?: number;
-      action:
-        | "freeze"
-        | "unfreeze"
-        | "refreeze"
-        | "unfreeze_denied"
-        | "tamper_rejected"
-        | "pass_recorded"
-        | "pass_invalidated"
-        | "completion_blocked"
-        | "goal_contract_locked"
-        | "goal_contract_tamper_rejected";
+      action: VerificationFreezeAuditAction;
       actor: "harness" | "model";
       revision?: number;
       specHash?: string;

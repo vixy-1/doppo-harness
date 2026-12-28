@@ -8,6 +8,14 @@ import {
   validateVerificationCommand,
   type VerifyOnSuccessSpec,
 } from "./decision-reuse.js";
+import {
+  analyzeDiffForSwallowedErrors,
+  formatContractWitnessRejection,
+  inspectWitnessAssetsForErrorPathChecks,
+  readWorkspaceTextForScan,
+  type ContractWitnessFailureCode,
+  type SwallowedErrorFinding,
+} from "./contract-witness.js";
 
 export const MIN_UNFREEZE_REASON_CHARS = 10;
 export const MAX_VERIFICATION_STALE_RETRIES = 2;
@@ -35,10 +43,12 @@ export interface FrozenVerificationSpec {
   readonly command: string;
   readonly targets: readonly string[];
   readonly passCriteria: VerificationPassCriteria;
-  /** SHA-256 fingerprint of canonical(command, targets, passCriteria). */
+  /** SHA-256 fingerprint of canonical(command, targets, passCriteria, witnessFiles). */
   readonly specHash: string;
-  /** SHA-256 hashes of non-target verifier script/config assets captured at freeze time. */
+  /** SHA-256 hashes of non-target verifier script/config assets (and witness files) captured at freeze time. */
   readonly verifierAssetHashes: Readonly<Record<string, string>>;
+  /** Explicit frozen contract witness files (also hashed into verifierAssetHashes). */
+  readonly witnessFiles?: readonly string[];
   readonly frozenAt: string;
   readonly revision: number;
   readonly source: VerificationFreezeSource;
@@ -68,7 +78,10 @@ export type VerificationFreezeAuditAction =
   | "pass_invalidated"
   | "completion_blocked"
   | "goal_contract_locked"
-  | "goal_contract_tamper_rejected";
+  | "goal_contract_tamper_rejected"
+  | "swallowed_error_detected"
+  | "contract_witness_rejected"
+  | "contract_witness_satisfied";
 
 export interface VerificationFreezeAuditEntry {
   readonly timestamp: string;
@@ -86,6 +99,8 @@ export interface VerificationFreezeAuditEntry {
 export interface FreezeVerificationInput {
   command: string;
   targets?: readonly string[];
+  /** Optional explicit witness test/script files to freeze into verifierAssetHashes. */
+  witnessFiles?: readonly string[];
   mustContain?: readonly string[];
   mustNotContain?: readonly string[];
   timeoutMs?: number;
@@ -131,7 +146,8 @@ export type PassFreshnessResult =
         | "spec_revision_mismatch"
         | "verifier_asset_modified"
         | "target_hash_stale"
-        | "target_hash_unreadable";
+        | "target_hash_unreadable"
+        | ContractWitnessFailureCode;
       changedPaths?: string[];
       detail: string;
     };
@@ -246,6 +262,7 @@ async function captureVerifierAssetHashes(
   command: string,
   excludedTargets: ReadonlySet<string>,
   rootDir: string,
+  extraWitnessFiles: readonly string[] = [],
 ): Promise<
   | { ok: true; hashes: Record<string, string> }
   | { ok: false; detail: string }
@@ -269,6 +286,22 @@ async function captureVerifierAssetHashes(
     if (hashed.hash !== "MISSING") {
       hashes[rel] = hashed.hash;
     }
+  }
+  // Explicitly declared witness files are ALWAYS frozen as verification assets
+  // (never excluded even if previously edited by the model) so they cannot be
+  // weakened after freeze without triggering verifier_asset_modified.
+  for (const rel of extraWitnessFiles) {
+    const hashed = await hashWorkspaceFile(rel, rootDir);
+    if (!hashed.ok) {
+      return { ok: false, detail: hashed.detail };
+    }
+    if (hashed.hash === "MISSING") {
+      return {
+        ok: false,
+        detail: `witness file does not exist on disk: ${rel}`,
+      };
+    }
+    hashes[rel] = hashed.hash;
   }
   return { ok: true, hashes };
 }
@@ -466,6 +499,11 @@ export class VerificationFreezeController {
   private lastPass: VerificationPassRecord | null = null;
   private workspaceEdited = false;
   private readonly trackedTargets = new Set<string>();
+  private readonly preSessionBaselines = new Map<string, string | null>();
+  private readonly swallowedErrorFindings = new Map<
+    string,
+    SwallowedErrorFinding[]
+  >();
   private goalContractLock: "none" | "harness" | "model" = "none";
   private readonly auditLog: VerificationFreezeAuditEntry[] = [];
   private flushedAuditCount = 0;
@@ -488,6 +526,19 @@ export class VerificationFreezeController {
 
   getTrackedTargets(): string[] {
     return [...this.trackedTargets].sort();
+  }
+
+  hasSwallowedErrorFindings(): boolean {
+    return this.swallowedErrorFindings.size > 0;
+  }
+
+  getSwallowedErrorFindings(): SwallowedErrorFinding[] {
+    const out: SwallowedErrorFinding[] = [];
+    for (const file of [...this.swallowedErrorFindings.keys()].sort()) {
+      const list = this.swallowedErrorFindings.get(file);
+      if (list) out.push(...list);
+    }
+    return out;
   }
 
   getGoalContractLock(): "none" | "harness" | "model" {
@@ -603,22 +654,45 @@ export class VerificationFreezeController {
       return { ok: false, code: "already_frozen", detail };
     }
 
+    const normalizedWitnessFiles: string[] = [];
+    for (const rawWitness of input.witnessFiles ?? []) {
+      const rel = normalizeWorkspaceRelPath(rawWitness, rootDir);
+      if (!rel) {
+        return {
+          ok: false,
+          code: "invalid_witness_file",
+          detail: `witness file path must stay inside workspace root: ${rawWitness}`,
+        };
+      }
+      normalizedWitnessFiles.push(rel);
+    }
+    const uniqueWitnessFiles = [...new Set(normalizedWitnessFiles)].sort();
+
     if (
       actor === "model" &&
       this.status === "none" &&
       this.workspaceEdited
     ) {
-      const detail =
-        "verification spec must be frozen BEFORE editing workspace files (initial post-edit freeze is rejected to prevent weakening criteria after implementation).";
-      this.recordAudit({
-        action: "tamper_rejected",
-        actor,
-        ...(opts.turn !== undefined ? { turn: opts.turn } : {}),
-        command: input.command.trim(),
-        reason: "post_edit_initial_freeze_denied",
-        detail,
-      });
-      return { ok: false, code: "post_edit_initial_freeze_denied", detail };
+      // Initial post-edit freeze is normally denied so the author cannot weaken
+      // criteria after seeing the code. The sole exception is when the contract
+      // witness sensor detected swallowed errors while no spec existed yet AND
+      // the author explicitly binds verified witness file(s) containing error-path
+      // checks so they become immutable frozen assets.
+      const allowingWitnessBind =
+        this.hasSwallowedErrorFindings() && uniqueWitnessFiles.length > 0;
+      if (!allowingWitnessBind) {
+        const detail =
+          "verification spec must be frozen BEFORE editing workspace files (initial post-edit freeze is rejected to prevent weakening criteria after implementation).";
+        this.recordAudit({
+          action: "tamper_rejected",
+          actor,
+          ...(opts.turn !== undefined ? { turn: opts.turn } : {}),
+          command: input.command.trim(),
+          reason: "post_edit_initial_freeze_denied",
+          detail,
+        });
+        return { ok: false, code: "post_edit_initial_freeze_denied", detail };
+      }
     }
 
     const command = input.command.trim();
@@ -655,6 +729,7 @@ export class VerificationFreezeController {
       command,
       excludedForAssets,
       rootDir,
+      uniqueWitnessFiles,
     );
     if (!assets.ok) {
       return {
@@ -662,6 +737,36 @@ export class VerificationFreezeController {
         code: "verifier_asset_unreadable",
         detail: assets.detail,
       };
+    }
+
+    // If explicitly binding witness files (or freezing while swallowed-error
+    // findings are active), verify immediately that the frozen assets include
+    // executable error-path witness checks (fail-closed).
+    if (uniqueWitnessFiles.length > 0 || this.hasSwallowedErrorFindings()) {
+      const witnessEval = await inspectWitnessAssetsForErrorPathChecks(
+        Object.keys(assets.hashes),
+        rootDir,
+      );
+      if (!witnessEval.satisfied) {
+        const code = witnessEval.code ?? "swallowed_error_missing_witness";
+        this.recordAudit({
+          action: "contract_witness_rejected",
+          actor,
+          ...(opts.turn !== undefined ? { turn: opts.turn } : {}),
+          command,
+          reason: code,
+          detail: witnessEval.reason,
+        });
+        return {
+          ok: false,
+          code,
+          detail: formatContractWitnessRejection(
+            code,
+            this.getSwallowedErrorFindings(),
+            witnessEval.reason,
+          ),
+        };
+      }
     }
 
     const passCriteria: VerificationPassCriteria = {
@@ -677,7 +782,13 @@ export class VerificationFreezeController {
 
     const isRefreeze = this.status === "unfrozen";
     const nextRevision = this.revision + 1;
-    const specHash = computeSpecHash(command, uniqueTargets, passCriteria);
+    const specHash = computeSpecHash(
+      command,
+      uniqueWitnessFiles.length > 0
+        ? [...uniqueTargets, ...uniqueWitnessFiles.map((w) => `witness:${w}`)]
+        : uniqueTargets,
+      passCriteria,
+    );
     const source: VerificationFreezeSource =
       input.source ??
       (isRefreeze ? "model_explicit_refreeze" : "pre_edit_freeze");
@@ -690,6 +801,9 @@ export class VerificationFreezeController {
       passCriteria,
       specHash,
       verifierAssetHashes: assets.hashes,
+      ...(uniqueWitnessFiles.length > 0
+        ? { witnessFiles: uniqueWitnessFiles }
+        : {}),
       frozenAt: new Date().toISOString(),
       revision: nextRevision,
       source,
@@ -945,15 +1059,59 @@ export class VerificationFreezeController {
     editedPaths: readonly string[],
     rootDir: string,
     turn?: number,
-  ): { invalidated: boolean; previousPassTurn?: number } {
+    preEditSnapshots?: ReadonlyMap<string, string | null>,
+  ): {
+    invalidated: boolean;
+    previousPassTurn?: number;
+    swallowedErrorFindings: SwallowedErrorFinding[];
+  } {
     this.workspaceEdited = true;
     const added: string[] = [];
+    const newFindings: SwallowedErrorFinding[] = [];
     for (const raw of editedPaths) {
       const rel = normalizeWorkspaceRelPath(raw, rootDir);
       if (rel) {
         this.trackedTargets.add(rel);
         added.push(rel);
+
+        if (preEditSnapshots && preEditSnapshots.has(rel)) {
+          if (!this.preSessionBaselines.has(rel)) {
+            this.preSessionBaselines.set(rel, preEditSnapshots.get(rel) ?? null);
+          }
+          const baseline = this.preSessionBaselines.get(rel) ?? null;
+          const afterRead = readWorkspaceTextForScan(rel, rootDir);
+          if (afterRead.ok && afterRead.content !== null) {
+            const scan = analyzeDiffForSwallowedErrors(
+              rel,
+              baseline,
+              afterRead.content,
+            );
+            if (scan.detected) {
+              const mutable = [...scan.findings];
+              this.swallowedErrorFindings.set(rel, mutable);
+              newFindings.push(...mutable);
+            } else {
+              this.swallowedErrorFindings.delete(rel);
+            }
+          }
+        }
       }
+    }
+
+    if (newFindings.length > 0) {
+      this.recordAudit({
+        action: "swallowed_error_detected",
+        actor: "harness",
+        ...(turn !== undefined ? { turn } : {}),
+        ...(this.spec
+          ? { revision: this.spec.revision, specHash: this.spec.specHash }
+          : {}),
+        targets: [...new Set(newFindings.map((f) => f.file))],
+        reason: "swallowed_error_diff",
+        detail: newFindings
+          .map((f) => `${f.file}:${f.line}[${f.kind}]`)
+          .join(", "),
+      });
     }
 
     if (this.lastPass !== null) {
@@ -968,9 +1126,13 @@ export class VerificationFreezeController {
         reason: "post_pass_edit",
         detail: `verification pass from turn ${prevTurn} invalidated by ${toolName}${added.length > 0 ? ` (${added.join(", ")})` : ""}`,
       });
-      return { invalidated: true, previousPassTurn: prevTurn };
+      return {
+        invalidated: true,
+        previousPassTurn: prevTurn,
+        swallowedErrorFindings: newFindings,
+      };
     }
-    return { invalidated: false };
+    return { invalidated: false, swallowedErrorFindings: newFindings };
   }
 
   /**
@@ -1067,6 +1229,46 @@ export class VerificationFreezeController {
       };
     }
 
+    if (this.hasSwallowedErrorFindings()) {
+      const witnessEval = await inspectWitnessAssetsForErrorPathChecks(
+        Object.keys(this.spec.verifierAssetHashes),
+        rootDir,
+      );
+      if (!witnessEval.satisfied) {
+        const code = witnessEval.code ?? "swallowed_error_missing_witness";
+        const detail = formatContractWitnessRejection(
+          code,
+          this.getSwallowedErrorFindings(),
+          witnessEval.reason,
+        );
+        this.lastPass = null;
+        this.recordAudit({
+          action: "contract_witness_rejected",
+          actor: "harness",
+          turn: input.turn,
+          revision: this.spec.revision,
+          specHash: this.spec.specHash,
+          command: input.command,
+          reason: code,
+          detail: witnessEval.reason,
+        });
+        return {
+          passed: false,
+          reason: code,
+          failureSummary: detail,
+        };
+      }
+      this.recordAudit({
+        action: "contract_witness_satisfied",
+        actor: "harness",
+        turn: input.turn,
+        revision: this.spec.revision,
+        specHash: this.spec.specHash,
+        command: input.command,
+        detail: witnessEval.reason,
+      });
+    }
+
     const allTargets = new Set<string>([
       ...this.spec.targets,
       ...this.trackedTargets,
@@ -1124,6 +1326,22 @@ export class VerificationFreezeController {
     turn?: number,
   ): Promise<PassFreshnessResult> {
     if (this.status === "none") {
+      if (this.hasSwallowedErrorFindings()) {
+        const code: ContractWitnessFailureCode = "swallowed_error_missing_witness";
+        const detail = formatContractWitnessRejection(
+          code,
+          this.getSwallowedErrorFindings(),
+          "No frozen verification spec with an executable error-path witness has been registered and passed.",
+        );
+        this.recordAudit({
+          action: "completion_blocked",
+          actor: "harness",
+          ...(turn !== undefined ? { turn } : {}),
+          reason: code,
+          detail,
+        });
+        return { ok: false, reason: code, detail };
+      }
       return { ok: true, enforced: false };
     }
     if (this.status === "unfrozen" || !this.spec) {
@@ -1259,6 +1477,33 @@ export class VerificationFreezeController {
       };
     }
 
+    if (this.hasSwallowedErrorFindings()) {
+      const witnessEval = await inspectWitnessAssetsForErrorPathChecks(
+        Object.keys(this.spec.verifierAssetHashes),
+        rootDir,
+      );
+      if (!witnessEval.satisfied) {
+        const code = witnessEval.code ?? "swallowed_error_missing_witness";
+        const detail = formatContractWitnessRejection(
+          code,
+          this.getSwallowedErrorFindings(),
+          witnessEval.reason,
+        );
+        this.lastPass = null;
+        this.recordAudit({
+          action: "completion_blocked",
+          actor: "harness",
+          ...(turn !== undefined ? { turn } : {}),
+          revision: this.spec.revision,
+          specHash: this.spec.specHash,
+          command: this.spec.command,
+          reason: code,
+          detail: witnessEval.reason,
+        });
+        return { ok: false, reason: code, detail };
+      }
+    }
+
     return { ok: true, enforced: true, pass: this.lastPass };
   }
 
@@ -1269,6 +1514,8 @@ export class VerificationFreezeController {
     this.lastPass = null;
     this.workspaceEdited = false;
     this.trackedTargets.clear();
+    this.preSessionBaselines.clear();
+    this.swallowedErrorFindings.clear();
     this.goalContractLock = "none";
     this.auditLog.length = 0;
     this.flushedAuditCount = 0;
@@ -1283,6 +1530,12 @@ export class VerificationFreezeController {
     next.workspaceEdited = this.workspaceEdited;
     for (const t of this.trackedTargets) {
       next.trackedTargets.add(t);
+    }
+    for (const [k, v] of this.preSessionBaselines) {
+      next.preSessionBaselines.set(k, v);
+    }
+    for (const [k, v] of this.swallowedErrorFindings) {
+      next.swallowedErrorFindings.set(k, structuredClone(v));
     }
     next.goalContractLock = this.goalContractLock;
     for (const entry of this.auditLog) {
@@ -1371,6 +1624,7 @@ export async function applyPostMutationVerification(params: {
   turn: number;
   durationMs: number;
   rootDir: string;
+  preEditSnapshots?: ReadonlyMap<string, string | null>;
 }): Promise<{ ok: boolean; output: string }> {
   const directBashCmd =
     params.toolName === "bash" &&
@@ -1401,12 +1655,23 @@ export async function applyPostMutationVerification(params: {
     };
   }
 
-  params.controller.recordWorkspaceMutation(
+  const mutation = params.controller.recordWorkspaceMutation(
     params.toolName,
     params.targetPaths,
     params.rootDir,
     params.turn,
+    params.preEditSnapshots,
   );
+  if (params.rawOk && mutation.swallowedErrorFindings.length > 0) {
+    const summary = mutation.swallowedErrorFindings
+      .slice(0, 5)
+      .map((f) => `${f.file}:${f.line}[${f.kind}]`)
+      .join(", ");
+    return {
+      ok: params.rawOk,
+      output: `${params.rawOutput}\n[CONTRACT_WITNESS_SENSOR detected=${mutation.swallowedErrorFindings.length} (${summary}): 凍結検証にエラー経路を直接検証する実行可能な witness チェックが必要です]`,
+    };
+  }
   return { ok: params.rawOk, output: params.rawOutput };
 }
 
