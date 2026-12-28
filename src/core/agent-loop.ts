@@ -1940,6 +1940,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
+        // Epoch fence: if cancellation or epoch advance fired while this tool
+        // was in-flight, drop stale post-execution side-effect recording so
+        // late outcomes never commit into journal/verification under a dead epoch.
+        if (!asyncSafety.isEpochActive(turnEpoch)) {
+          return {
+            call,
+            parsedArgs,
+            ok: false,
+            output: `ERROR: [async_safety:stale_epoch_or_cancelled] tool result discarded after epoch advance/cancellation (turnEpoch=${turnEpoch}, currentEpoch=${asyncSafety.getEpoch()})`,
+            durationMs: Date.now() - toolStart,
+            deduplicated: false,
+          };
+        }
         let effectiveOk = rawResult.ok;
         let effectiveOutput = rawResult.output;
         if (!dup.duplicate && isWorkspaceMutatingTool(call.name)) {
@@ -2020,6 +2033,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         outcome: ToolOutcome,
         skipCircuitBreaker = false,
       ): Promise<boolean> => {
+        if (!asyncSafety.isEpochActive(turnEpoch)) {
+          return false;
+        }
         const { call, parsedArgs, ok, output, durationMs, usage } = outcome;
         const truncated = contextManager.truncateOutput(
           output,
@@ -2412,6 +2428,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
                   ok: false,
                   output: `ERROR: [async_safety:${verifyAuth.code}] ${verifyAuth.detail}`,
                 };
+            if (!asyncSafety.isEpochActive(turnEpoch)) {
+              checkAbort();
+              break;
+            }
             const verifyDurationMs = Date.now() - verifyStart;
             dedup.recordMutation("bash", bashArgs, turn);
             const verifyRec =

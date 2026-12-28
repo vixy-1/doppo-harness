@@ -480,5 +480,88 @@ describe("Track 2: Async Safety Contract (turn epoch, single-use approval token,
     });
     expect(afterRevoke.ok).toBe(false);
     if (!afterRevoke.ok) expect(afterRevoke.status).toBe(409);
+
+    // Omitting expectedEpoch when entry carries an epoch fails closed (409)
+    const rec2 = store.register({
+      id: "apr-2",
+      threadId: "t1",
+      ownerPrincipalId: "p1",
+      epoch: 3,
+      command: "git push",
+      rootDir: "/tmp/ws",
+      timeoutMs: 30_000,
+      onTimeout: () => undefined,
+      resolve: () => undefined,
+    });
+    const missingEpoch = store.settleFromCaller({
+      id: "apr-2",
+      callerPrincipalId: "p1",
+      decision: { approved: true },
+      expectedCommandHash: rec2.commandHash,
+    });
+    expect(missingEpoch.ok).toBe(false);
+    if (!missingEpoch.ok) expect(missingEpoch.status).toBe(409);
+    store.cancelAll("cleanup");
+  });
+
+  it("discards in-flight tool outcomes and skips journal tool_result when cancelled mid-execution", async () => {
+    await withDisposableDir("doppo-async-inflight-", async (dir) => {
+      const ws = path.join(dir, "ws");
+      const jdir = path.join(dir, "journals");
+      fs.mkdirSync(ws, { recursive: true });
+      const journal = new RunJournal({ journalDir: jdir, runId: "inflight-cancel" });
+
+      const ac = new AbortController();
+      const toolEndEvents: string[] = [];
+      const registry = new ToolRegistry();
+      registry.register({
+        name: "slow_tool",
+        description: "slow tool that completes after abort",
+        inputSchema: z.object({}),
+        async execute() {
+          ac.abort();
+          return { ok: true, output: "LATE_RESULT_SHOULD_NOT_COMMIT" };
+        },
+      });
+
+      const session = new Session();
+      session.push({ role: "user", content: "Run slow_tool" });
+
+      const res = await runAgentLoop({
+        session,
+        settings: { ...DEFAULT_SETTINGS, max_steps: 4, auto_compaction: false },
+        rootDir: ws,
+        llmClient: {
+          streamTurn: vi
+            .fn()
+            .mockResolvedValueOnce(
+              mkAnswer("", [mkCall("s1", "slow_tool", {})]),
+            ),
+        },
+        registry,
+        contextManager: new ContextManager(),
+        logger: { filePath: "", write: async () => {} },
+        emit: (ev) => {
+          if (ev.type === "tool-end") toolEndEvents.push(ev.output);
+        },
+        abortSignal: ac.signal,
+        runJournal: journal,
+      });
+
+      expect(res.endReason).toBe("stopped");
+      // Late result must NOT be emitted as tool-end or pushed verbatim into history
+      expect(toolEndEvents).toEqual([]);
+      const toolMsg = session.messages.find((m) => m.role === "tool" && m.id === "s1");
+      expect(toolMsg && toolMsg.role === "tool" ? toolMsg.output : "").not.toContain(
+        "LATE_RESULT_SHOULD_NOT_COMMIT",
+      );
+      // History stays strictly paired (repaired with ABORT_TOOL_RESULT in finally)
+      expect(verifyToolCallResultHistory(session.messages).ok).toBe(true);
+      // Journal did NOT write a stale `tool_result` after cancellation
+      const events = readRunJournal(journal.journalPath).events;
+      expect(events.some((e) => e.type === "tool_result" && e.callId === "s1")).toBe(
+        false,
+      );
+    });
   });
 });

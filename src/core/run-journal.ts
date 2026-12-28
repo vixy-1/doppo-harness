@@ -802,26 +802,34 @@ export function inspectRunJournalForRecovery(
         runId = ev.runId;
         break;
       case "epoch_advanced":
-        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        if (Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         break;
       case "approval_token_issued":
-        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        if (Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         openTokenDigests.add(ev.tokenDigest);
         break;
       case "approval_token_consumed":
-        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        if (Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         openTokenDigests.delete(ev.tokenDigest);
         consumedTokenDigests.add(ev.tokenDigest);
         break;
       case "approval_token_revoked":
-        highestEpoch = Math.max(highestEpoch, ev.epoch);
+        if (Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
+          highestEpoch = Math.max(highestEpoch, ev.epoch);
+        }
         for (const d of ev.tokenDigests) {
           openTokenDigests.delete(d);
           explicitlyRevokedTokenDigests.add(d);
         }
         break;
       case "tool_intent":
-        if (ev.epoch !== undefined) {
+        if (ev.epoch !== undefined && Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
           highestEpoch = Math.max(highestEpoch, ev.epoch);
         }
         openIntents.set(ev.callId, {
@@ -834,7 +842,7 @@ export function inspectRunJournalForRecovery(
         });
         break;
       case "tool_result":
-        if (ev.epoch !== undefined) {
+        if (ev.epoch !== undefined && Number.isSafeInteger(ev.epoch) && ev.epoch >= 0) {
           highestEpoch = Math.max(highestEpoch, ev.epoch);
         }
         openIntents.delete(ev.callId);
@@ -924,6 +932,37 @@ export function inspectRunJournalForRecovery(
     reconciliation = "halt_ambiguous_or_mismatch";
   } else {
     reconciliation = "ready_to_resume";
+  }
+
+  // Merge sibling snapshot's epoch & activeTokenDigests so truncated tail lines
+  // can never understate highestEpoch or drop an open token digest.
+  const siblingSnapPath = journalPath.replace(/\.journal\.jsonl$/, ".snapshot.json");
+  if (siblingSnapPath !== journalPath && fs.existsSync(siblingSnapPath)) {
+    try {
+      const snapRaw = JSON.parse(fs.readFileSync(siblingSnapPath, "utf8")) as Record<string, unknown>;
+      if (snapRaw && typeof snapRaw === "object" && (runId === null || snapRaw.runId === runId)) {
+        if (
+          typeof snapRaw.currentEpoch === "number" &&
+          Number.isSafeInteger(snapRaw.currentEpoch) &&
+          snapRaw.currentEpoch >= 0
+        ) {
+          highestEpoch = Math.max(highestEpoch, snapRaw.currentEpoch);
+        }
+        if (Array.isArray(snapRaw.activeTokenDigests)) {
+          for (const d of snapRaw.activeTokenDigests) {
+            if (typeof d === "string" && d.length > 0 && !consumedTokenDigests.has(d)) {
+              openTokenDigests.add(d);
+            }
+          }
+        }
+      }
+    } catch (snapErr: unknown) {
+      // Corrupt/partial snapshot is non-fatal when journal itself is readable;
+      // fail-closed recovery still proceeds from journal events.
+      if (snapErr instanceof Error && snapErr.message.length === 0) {
+        throw snapErr;
+      }
+    }
   }
 
   // Every pre-crash unconsumed or previously revoked approval token is

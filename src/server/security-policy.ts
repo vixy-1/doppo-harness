@@ -426,9 +426,8 @@ export class ApprovalBindingStore {
     }
 
     if (
-      params.expectedEpoch !== undefined &&
       entry.epoch !== undefined &&
-      entry.epoch !== params.expectedEpoch
+      params.expectedEpoch !== entry.epoch
     ) {
       return {
         ok: false,
