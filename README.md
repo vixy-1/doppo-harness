@@ -1,5 +1,9 @@
 # doppo
 
+日本語 | [English](README.en.md)
+
+![doppo UI](docs/assets/ui.png)
+
 ローカルで動くマルチプロバイダー対応の AI コーディングエージェントハーネスです。  
 Vercel AI SDK Core + Hono 製で、ブラウザ UI から複数のクラウド／ローカル LLM に接続し、シャドウワークスペース上で安全にコード調査・編集・検証を進められます。
 
